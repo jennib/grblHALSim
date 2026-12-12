@@ -15,6 +15,7 @@ DATA_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Lo
             / "grblHAL Simulator" if FROZEN and sys.platform == "win32" else ROOT / ".simulator")
 DEFAULT_PORT = 23 if sys.platform == "win32" else 2323
 CHUNK_SIZE = 4096
+OUTPUT_HIGH_WATER = 65536
 
 
 class SimulatorSession:
@@ -55,7 +56,7 @@ class SimulatorSession:
 
     def poll(self):
         now = monotonic()
-        self.engine.tick(now)
+        self.engine.tick(now, allow_auto_report=len(self.pending_output) < OUTPUT_HIGH_WATER)
         if self.client is None:
             try:
                 client, peer = self.listener.accept()
@@ -68,11 +69,12 @@ class SimulatorSession:
                 client.close()
                 return None
             self.client, self.peer = client, peer
+            self.engine.start_sender_reports(now)
             self.send(BANNER)
 
         # Leave excess input in the socket until the controller has processed
         # enough commands. This also bounds the work done in a Tk timer callback.
-        if len(self.engine.commands) < 128 and len(self.pending_output) < 65536:
+        if len(self.engine.commands) < 128 and len(self.pending_output) < OUTPUT_HIGH_WATER:
             try:
                 data = self.client.recv(CHUNK_SIZE)
             except BlockingIOError:

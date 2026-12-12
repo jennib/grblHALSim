@@ -70,7 +70,9 @@ SETTINGS = {
     5: Setting(0, "Invert limit inputs", 4, 3, maximum=PROFILE_AXIS_MASK),
     6: Setting(0, "Invert probe inputs", 1, 12, format="Probe,N/A", maximum=3),
     10: Setting(511, "Status report options", 1, 1,
-                format="Machine position,Buffer state,Line number,Feed and speed,Pin state,Work offsets,Overrides,Probe coordinates,Sync on WCO change", maximum=511),
+                format=("Machine position,Buffer state,Line number,Feed and speed,Pin state,Work offsets,Overrides,"
+                        "Probe coordinates,Sync on WCO change,Parser state,Alarm substate,Run substate,"
+                        "Report while homing,Distance to go,Extended"), maximum=32767),
     11: Setting(0.01, "Junction deviation", 6, 1, "mm", "#0.000", 0, 10),
     13: Setting(0, "Report in inches", 0, 1, maximum=1),
     20: Setting(1, "Soft limits", 0, 3, maximum=1),
@@ -114,6 +116,7 @@ SETTINGS = {
     384: Setting(0, "Disable G92 persistence", 0, 1, maximum=1),
     392: Setting(4, "Safety door spindle on delay", 6, 13, "seconds", "###0.0", 0, 120),
     393: Setting(1, "Safety door coolant on delay", 6, 13, "seconds", "###0.0", 0, 120),
+    481: Setting(0, "Automatic status report interval", 5, 1, "ms", "###0", 0, 1000),
 }
 
 for index, axis in enumerate("XYZ"):

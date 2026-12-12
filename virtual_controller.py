@@ -50,7 +50,7 @@ OVERRIDE_ADJUSTMENTS = (0, 10, -10, 1, -1)
 PLANNER_CAPACITY = 15
 PLANNED_CODES = PLANNER_MOTION | {17, 18, 19, 20, 21, 40, 53, 61, 90, 91, 91.1, 93, 94, 95, *WORKSPACES}
 LEGACY_REALTIME = {ord("?"), ord("!"), ord("~")}
-REALTIME = {0x18, 0x19, *range(0x80, 0x86), 0x87, 0x88, 0x89,
+REALTIME = {0x05, 0x18, 0x19, *range(0x80, 0x86), 0x87, 0x88, 0x89, 0x8C,
             *range(0x90, 0xA0), 0xA0, 0xA1, 0xA3}
 OVERRIDE_CODES = {48, 49, 50, 51, 53, 56}
 AUXILIARY_CODES = set(range(62, 69))
@@ -379,7 +379,7 @@ class VirtualController:
         self.alarm = (10 if SimulatorInput.ESTOP in self.inputs else
                       1 if self.hard_limits_enabled and self.limit_mask() else
                       11 if self.homing_required and not self.homed else 0)
-        self.auto_status_interval = 0
+        self.start_sender_reports()
         self.optional_stop = False
         self.single_block = False
         if not self.alarm:
@@ -432,6 +432,16 @@ class VirtualController:
             self.reset()
         self.cancel_commands()
         self.auto_status_interval = 0
+        self.native_auto_reporting = False
+
+    def start_sender_reports(self, now=None):
+        self.last_reported_modal = None
+        self.configure_auto_report(self.settings[481], monotonic() if now is None else now, native=True)
+
+    def configure_auto_report(self, interval, now, *, native):
+        self.native_auto_reporting = native and interval > 0
+        self.auto_status_interval = interval / 1000
+        self.next_status = now + self.auto_status_interval
 
     @property
     def homing_enabled(self):
@@ -584,8 +594,9 @@ class VirtualController:
 
     def realtime(self, byte, now):
         self.advance(now)
-        if byte in (ord("?"), 0x80, 0x87):
-            self.emit(self.status(full=byte == 0x87))
+        if byte in (ord("?"), 0x05, 0x80, 0x87):
+            if byte in (ord("?"), 0x87) or not self.native_auto_reporting:
+                self.emit_status(full=byte == 0x87)
         elif byte == 0x83:
             self.emit(self.modal_report())
         elif byte == 0x84 and not self.alarm and self.check_position is None and self.pending_tool is None:
@@ -594,6 +605,9 @@ class VirtualController:
             self.optional_stop = not self.optional_stop
         elif byte == 0x89:
             self.single_block = not self.single_block
+        elif byte == 0x8C and self.settings[481]:
+            interval = 0 if self.native_auto_reporting else self.settings[481]
+            self.configure_auto_report(interval, now, native=True)
         elif byte == 0x18:
             homing = self.is_homing()
             self.reset()
@@ -627,9 +641,8 @@ class VirtualController:
                     self.restore_after_tool_change(now)
             elif self.held_at is not None:
                 self.resume_held_motion(now)
-        elif byte == 0x85 and self.motion and self.motion.kind == "Jog":
-            self.motion = None
-            self.held_at = None
+        elif byte == 0x85:
+            self.cancel_jog()
         elif 0x90 <= byte < 0x9E:
             if byte < 0x95:
                 self.set_override(0, byte - 0x90, now)
@@ -657,6 +670,16 @@ class VirtualController:
             self.apply_auxiliary_outputs(self.motion.outputs)
             self.motion.outputs = ()
         self.spindle_stopped = False
+
+    def cancel_jog(self):
+        if self.motion and self.motion.kind == "Jog":
+            self.motion = None
+            self.held_at = None
+        self.commands = deque(line for line in self.commands if line is None or not strip_comments(line).startswith("$J="))
+        partial = self.line.lstrip().upper()
+        if partial and (b"$J=".startswith(partial) or partial.startswith(b"$J=")):
+            self.line.clear()
+            self.line_overflow = False
 
     def start_door_hold(self, now):
         if self.alarm or self.check_position is not None:
@@ -924,6 +947,11 @@ class VirtualController:
         if self.door_active:
             substate = {"retract": 2, "restore": 3}.get(self.door_stage, int(self.door_open))
             mode = f"Door:{substate}"
+        report_mask = int(self.settings[10])
+        if mode == "Alarm" and (full or report_mask & 1024):
+            mode = f"Alarm:{self.alarm}"
+        elif mode == "Run" and report_mask & 2048 and self.motion.kind == "Probe":
+            mode = "Run:2"
         limits = self.limit_mask()
         pins = "".join(axis for index, axis in enumerate(AXES) if limits & (1 << index))
         if self.probe_pin():
@@ -946,7 +974,7 @@ class VirtualController:
         if self.settings[32] == 1:
             spindle_mode, speed = self.laser_output()
             spindle_active = speed > 0
-        options = 511 if full else int(self.settings[10])
+        options = report_mask | 511 if full else report_mask
         work = self.work_offset(self.modal.workspace)
         position = f"MPos:{self.coordinates(self.position)}" if options & 1 else (
             f"WPos:{self.coordinates(tuple(value - offset for value, offset in zip(self.position, work)))}")
@@ -958,6 +986,9 @@ class VirtualController:
             fields.append(f"Bf:{PLANNER_CAPACITY - len(self.planner) - active_block},{max(0, 128 - rx_used)}")
         if options & 4 and self.motion and self.motion.line_number:
             fields.append(f"Ln:{self.motion.line_number}")
+        if options & 8192 and self.motion:
+            delta = tuple(end - current for end, current in zip(self.motion.target, self.position))
+            fields.append(f"DTG:{self.coordinates(delta)}")
         if options & 8:
             fields.append(f"FS:{feed:.0f},{speed:.0f}")
         if pins and options & 16:
@@ -977,9 +1008,24 @@ class VirtualController:
             fields.append("Sc:" + "".join(axis for axis, factor in zip(AXES, self.modal.factors) if factor != 1))
         if self.input_result is not None:
             fields.append(f"In:{self.input_result:g}")
+        if full:
+            fields.append("FW:grblHAL")
+            if self.settings[481]:
+                fields.append(f"AR:{self.settings[481]:g}" if self.native_auto_reporting else "AR")
+            fields.append(f"TLR:{int(self.tool_reference is not None)}")
+        if self.settings[32] == 2 and (full or options & 16384):
+            fields.append(f"D:{int(self.modal.diameter_mode)}")
         return "<" + "|".join(fields) + ">"
 
-    def tick(self, now):
+    def emit_status(self, full=False):
+        self.emit(self.status(full=full))
+        if int(self.settings[10]) & 512:
+            modal = self.modal_report()
+            if modal != self.last_reported_modal:
+                self.last_reported_modal = modal
+                self.emit(modal)
+
+    def tick(self, now, *, allow_auto_report=True):
         self.advance(now)
         self.poll_auxiliary_input(now)
         for _ in range(64):
@@ -1006,6 +1052,10 @@ class VirtualController:
                 break
             else:
                 command = queue[0]
+            if active and command is not None and strip_comments(command) == "$G":
+                self.system_command("$G", now)
+                queue.popleft()
+                continue
             if active and (self.single_block or self.macro_after_motion or active.kind != "Move"
                            or len(self.planner) >= PLANNER_CAPACITY - 1):
                 break
@@ -1045,7 +1095,8 @@ class VirtualController:
             if command and self.on_command:
                 self.on_command(strip_comments(command))
         if self.auto_status_interval and now >= self.next_status:
-            self.emit(self.status())
+            if allow_auto_report and (not self.native_auto_reporting or not self.is_homing() or int(self.settings[10]) & 4096):
+                self.emit_status()
             self.next_status = now + self.auto_status_interval
 
     def respond(self, status="ok"):
@@ -1249,7 +1300,8 @@ class VirtualController:
         self.probe_success = success
         self.probe_position = self.position
         self.probe_workspace = self.modal.workspace
-        self.emit(self.probe_report())
+        if int(self.settings[10]) & 128:
+            self.emit(self.probe_report())
         if self.tool_change_phase in ("seek", "locate"):
             self.finish_tool_probe(success, now)
             return
@@ -1499,7 +1551,7 @@ class VirtualController:
             self.homed_mask = 0
             self.reset()
         elif match := SETTING_COMMAND.fullmatch(command):
-            self.setting_command(int(match[1]), match[2])
+            self.setting_command(int(match[1]), match[2], now)
         elif command.startswith("$AUTO="):
             try:
                 interval = int(command[6:])
@@ -1507,8 +1559,7 @@ class VirtualController:
                 raise CommandError(2) from error
             if not 0 <= interval <= 60000:
                 raise CommandError(52)
-            self.auto_status_interval = max(0.05, interval / 1000) if interval else 0
-            self.next_status = now + self.auto_status_interval
+            self.configure_auto_report(max(50, interval) if interval else 0, now, native=False)
         else:
             raise CommandError(3)
         self.respond()
@@ -1535,7 +1586,7 @@ class VirtualController:
         write_state(self.state_path, self.settings, self.offsets, self.references, startup, self.tools)
         self.startup = tuple(startup)
 
-    def setting_command(self, number, value):
+    def setting_command(self, number, value, now=None):
         setting = SETTINGS.get(number)
         if setting is None:
             raise CommandError(3)
@@ -1547,7 +1598,7 @@ class VirtualController:
         if number in (24, 25) and int(self.settings[22]) & 512:
             raise CommandError(53)
         value = float(value)
-        if not setting.validate(value):
+        if not setting.validate(value) or number == 481 and 0 < value < 100:
             raise CommandError(52)
         if self.settings[number] == value:
             return
@@ -1557,6 +1608,10 @@ class VirtualController:
             settings.update(dict.fromkeys(range(first, first + 3), value))
         write_state(self.state_path, settings, self.offsets, self.references, self.startup, self.tools)
         self.settings = settings
+        if number == 10:
+            self.last_reported_modal = None
+        if number == 481 and (self.native_auto_reporting or value == 0):
+            self.configure_auto_report(value, monotonic() if now is None else now, native=True)
         if number == 32 and value != 2:
             if self.modal.css:
                 self.modal.speed = self.spindle_rpm(self.modal)
@@ -2453,11 +2508,13 @@ class VirtualController:
         path_points = [path.point(fraction) for fraction in checkpoints] if path else [target]
         probe = mode in PROBE_MODES
         probe_away = mode in (38.4, 38.5)
-        if jog and self.settings[40] and self.homed:
+        requested_target = target
+        if jog and self.settings[40] and self.homed_mask:
             margin = self.settings[27]
             target = tuple(min(max(value, low + min(margin, (high - low) / 2)),
                                high - min(margin, (high - low) / 2))
-                           for value, (low, high) in zip(target, self.bounds()))
+                           if i in axes and self.homed_mask & (1 << i) else value
+                           for i, (value, (low, high)) in enumerate(zip(target, self.bounds())))
         elif self.settings[20] and self.homed and (not probe or int(self.settings[65]) & 2) and any(
                 value < low - 1e-8 or value > high + 1e-8
                 for point in path_points for value, (low, high) in zip(point, self.bounds())):
@@ -2475,7 +2532,7 @@ class VirtualController:
             return
         distance = path.length if path else math.dist(origin, target)
         if distance < 1e-9:
-            if jog or probe:
+            if probe or jog and requested_target == target:
                 raise CommandError(33)
             return
 

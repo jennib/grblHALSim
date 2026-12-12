@@ -1012,6 +1012,82 @@ class SenderWorkflow(unittest.TestCase):
             self.assertEqual(len(emissions), 1)
             self.assertTrue(emissions[0].startswith("<Idle|"))
 
+    def test_jog_toward_a_homed_boundary_is_an_acknowledged_noop(self):
+        self.command("$H")
+        for _ in range(3):
+            self.command("$J=G21 G91 X-1 F3000")
+            self.assertIn("MPos:1.500,1.500,-1.500", self.status())
+        self.command("$J=G21 G91 X0 F3000", "error:33")
+        self.command("$J=G21 G91 X1 F3000")
+        self.command("G4 P0")
+        self.assertIn("MPos:2.500,1.500,-1.500", self.status())
+
+    def test_jog_cancel_clears_remaining_jog_commands_but_keeps_program_lines(self):
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.session.engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"$J=G21 G91 Z-90 F1500\n$J=G21 G91 Z-10 F1500\nG21\n?")
+            self.assertEqual(self.read_until(lambda line: line.startswith("<"))[:-1], ["ok"])
+            clock.return_value += 0.3
+            self.assertTrue(self.status(b"\x85?").startswith("<Idle|"))
+            self.read_until(lambda line: line == "ok")
+            stopped = self.status()
+            clock.return_value += 10
+            self.assertEqual(self.status(), stopped)
+
+    def test_nc_sender_probe_lift_dwell_and_slow_touch_have_distinct_durations(self):
+        self.command("G53 G0 X60 Y60 Z-35")
+        engine = self.session.engine
+        engine.place_plate((1, 1), 10, 15, 6.35)
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"G21 G91\nG38.2 Z-30 F200\nG0 Z4\nG4 P0.1\nG38.2 Z-5 F75\n?")
+            self.read_until(lambda line: line.startswith("<Run|"))
+            self.assertEqual(engine.motion.kind, "Probe")
+            clock.return_value += engine.motion.duration + 0.001
+            self.status()
+            self.assertEqual(engine.motion.kind, "Move")
+            self.assertAlmostEqual(engine.motion.duration, 0.146, places=3)
+            clock.return_value += engine.motion.duration + 0.001
+            self.status()
+            self.assertEqual(engine.motion.kind, "Dwell")
+            self.assertAlmostEqual(engine.motion.duration, 0.1)
+            clock.return_value += 0.101
+            self.status()
+            self.assertEqual(engine.motion.kind, "Probe")
+            self.assertAlmostEqual(engine.motion.duration, 3.202, places=3)
+            clock.return_value += engine.motion.duration + 0.001
+            self.read_until(lambda line: line == "[PRB:60.000,60.000,-40.000:1]")
+            self.assertIn("MPos:60.000,60.000,-40.000", self.status())
+
+    def test_automatic_status_reports_can_be_toggled_and_forced(self):
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.command("$481=50", "error:52")
+            self.command("$481=100")
+            self.assertIn("|AR|", self.status(b"\x87"))
+            self.assertIn("|AR:100|", self.status(b"\x8c\x87"))
+            self.socket.sendall(b"\x80\x05")
+            clock.return_value = 100.101
+            self.assertEqual(len(self.read_until(lambda line: line.startswith("<"))), 1)
+            self.assertIn("|AR|", self.status(b"\x8c\x87"))
+            self.assertTrue(self.status(b"\x05").startswith("<Idle|"))
+
+    def test_extended_status_options_and_live_parser_query(self):
+        self.command("$10=10239")
+        self.status()
+        self.read_until(lambda line: line.startswith("[GC:"))
+        self.command("G20")
+        self.status()
+        self.assertIn(" G20 ", self.read_until(lambda line: line.startswith("[GC:"))[-1])
+        self.command("G21")
+        self.session.engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100):
+            self.socket.sendall(b"G91 G1 X10 F600\n$G\n\x87")
+            reports = self.read_until(lambda line: line.startswith("<Run|"))
+            self.assertTrue(any(line.startswith("[GC:") for line in reports[:-1]))
+            self.assertIn("|DTG:10.000,0.000,0.000|", reports[-1])
+            self.assertIn("|FW:grblHAL|", reports[-1])
+
     def test_probe_miss_and_pre_trigger_are_distinct_alarms(self):
         self.command("G53 G0 X60 Y60 Z-35")
         self.session.engine.set_input(SimulatorInput.PROBE)

@@ -30,11 +30,15 @@ The simulator accepts the four-axis masks used by ncSender profiles, including `
 
 Toggle **Probe** for ncSender's probe connection test, then release it before running a cycle. Use **Remove** to test a missed contact.
 
+In ncSender’s two-touch Z cycle, `G0 Z4` lifts 4 mm, `G4 P0.1` waits 0.1 seconds, and the second touch at `F75` takes about 3.2 seconds to travel back 4 mm at `1×` playback. If a probe move reports `ALARM:5`, check that the plate lies within the programmed search distance. Jog commands limited to the current position by `$40` are acknowledged without moving the machine.
+
 ## Controller compatibility
 
 The simulator supports linear motion, circular and helical interpolation in all three planes, G5 and G5.1 splines in the XY plane, inverse-time feed, feed per revolution, G38.2–G38.5 probing, and the nine work coordinate systems. G33 and G33.1 model spindle-synchronized travel and tapping with a virtual spindle. G28.1 and G30.1 save machine positions for G28 and G30. G51 scales the programmed axes and G50 cancels scaling. `$C` checks G-code without moving the machine or saving offsets and reference points.
 
 The motion queue acknowledges regular moves on acceptance. Its look-ahead uses `$11` to calculate junction speeds between eligible queued moves. `G4 P0` waits for queued motion to finish. Numbered blocks report the executing line in `Ln:` when enabled by `$10`. The simulator models G73, G81–G83, G85, G86, and G89 canned cycles with G98 and G99 retract modes.
+
+Set `$481` to 100–1000 ms for automatic status reports on controller reset or sender connection, or to `0` to disable them. Real-time `0x8C` toggles configured reporting and `0x87` requests a full status report. `$10` also supports reporting parser changes, alarm and probe substates, and distance to go.
 
 `$60` controls whether program end (`M2` or `M30`) resets the feed, rapid, and spindle overrides or selects G54. Its two bits configure those actions independently.
 
