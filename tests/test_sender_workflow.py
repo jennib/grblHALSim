@@ -281,6 +281,30 @@ class SenderWorkflow(unittest.TestCase):
             clock.return_value = 105
             self.assertEqual(self.read_until(lambda line: line == "ok"), ["ok"])
 
+    def test_seam_reentry_feed_word_does_not_stall_the_following_moves(self):
+        self.command("$H")
+        self.command("G10 L2 P1 Z-30")
+        self.command("G53 G0 X80.65 Y4.45 Z-26")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(
+                b"F0 (Seam re-entry)\nG1 Z-1.616646 F60\nG1 X80.65 Y4.45 Z-2.539 F20320\n"
+                b"G1 X81.28 Y4.45 Z-2.54\nG1 X81.28 Y749.5 Z-2.54\n?"
+            )
+            replies = self.read_until(lambda line: line.startswith("<"))
+            self.assertEqual(replies[:-1], ["ok"] * 5)
+            self.assertAlmostEqual(engine.motion.duration, 5.617, places=3)
+            self.assertTrue(all(move.profile.entry > 0 for move in engine.planner))
+            clock.return_value = 100.5
+            self.assertIn("MPos:80.650,4.450,-26.499", self.status())
+            clock.return_value = 106
+            running = self.status()
+            self.assertIn("|FS:4000,0|", running)
+            self.assertGreater(engine.position[1], 4.45)
+            clock.return_value = 118
+            self.assertTrue(self.status().startswith("<Idle|MPos:81.280,749.500,-32.540|"))
+
     def test_arcs_check_mode_and_extended_offsets(self):
         self.command("G53 G0 X60 Y60 Z-30")
         self.command("G91 G3 X20 Z-5 I10 J0 F600")
