@@ -1,0 +1,10 @@
+grblHAL Simulator Desktop is distributed under the GNU General Public License,
+version 3 or, at your option, any later version.
+
+You may copy, modify, and redistribute it under those terms. It comes without
+any warranty, to the extent permitted by applicable law.
+
+See simulator/COPYING.simulator for the complete license and upstream notices.
+The simulator is based on grblHAL/Simulator, grblHAL/core, and Plugin_SD_card.
+The release's corresponding source includes the original copyright and license
+notices, native bridge, GUI, and build instructions.
