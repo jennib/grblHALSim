@@ -593,10 +593,89 @@ class SenderWorkflow(unittest.TestCase):
             self.socket.sendall(b"$HZ\n?")
             self.assertTrue(self.read_until(lambda line: line.startswith("<"))[-1].startswith("<Home|"))
             phases = self.session.engine.home_phases
-            locate_feed = self.session.engine.settings[24]
-            self.assertEqual(sum(feed == locate_feed and duration is None for _, feed, duration in phases), 6)
+            self.assertEqual(sum(leg.stage == "locate" for leg in phases), 3)
             self.session.engine.set_input(SimulatorInput.SAFETY_DOOR)
             self.assertEqual(self.read_until(lambda line: line.startswith("ALARM:"))[-1], "ALARM:7")
+
+    def test_homing_group_stops_each_axis_when_its_switch_triggers(self):
+        self.command("$44=3")
+        self.command("$45=0")
+        self.command("G53 G0 X20 Y80 Z-30")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"$H\n?")
+            self.read_until(lambda line: line.startswith("<Home|"))
+            clock.return_value += engine.motion.duration + 0.01
+            stopped_x = self.status()
+            self.assertIn("MPos:0.000,60.000,-30.000", stopped_x)
+            self.assertIn("|Pn:X|", stopped_x)
+            clock.return_value += engine.motion.duration / 2
+            self.assertIn("MPos:0.000,30.000,-30.000", self.status())
+            for _ in range(12):
+                if engine.motion is None:
+                    break
+                clock.return_value += engine.motion.duration + 0.01
+                self.session.poll()
+            self.read_until(lambda line: line == "ok")
+            self.assertIn("MPos:1.500,1.500,-30.000", self.status())
+
+    def test_homing_reports_missing_contact_and_preserves_other_homed_axes(self):
+        self.command("$HX")
+        engine = self.session.engine
+        engine.set_homing_switch_available("Z", False)
+        self.command("$HZ", "ALARM:9")
+        self.assertIn("|H:0,1|", self.status())
+
+    def test_sixth_homing_group_uses_per_axis_seek_and_locate_rates(self):
+        for setting in ("$44=0", "$45=0", "$49=4", "$25=1200"):
+            self.command(setting)
+        self.assertIn("$192=1200", self.command("$192"))
+        self.command("$22=587")
+        self.command("$25=1300", "error:53")
+        self.command("$192=300")
+        self.command("$182=90")
+        self.command("G53 G0 X60 Y60 Z-30")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"$H\n?")
+            self.read_until(lambda line: line.startswith("<Home|"))
+            self.assertEqual(engine.motion.peak_feed, 300)
+            self.assertTrue(any(leg.stage == "locate" and leg.feed == 90 for leg in engine.home_phases))
+            for _ in range(10):
+                if engine.motion is None:
+                    break
+                clock.return_value += engine.motion.duration + 0.01
+                self.session.poll()
+            self.read_until(lambda line: line == "ok")
+            self.assertIn("MPos:60.000,60.000,-1.500", self.status())
+            self.assertIn("|H:1,4|", self.status())
+
+    def test_homing_accepts_injected_contact_then_detects_stuck_pull_off(self):
+        self.command("G53 G0 X60 Y60 Z-30")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock, patch("virtual_controller.monotonic", clock):
+            self.socket.sendall(b"$HZ\n?")
+            self.read_until(lambda line: line.startswith("<Home|"))
+            clock.return_value += 0.2
+            engine.set_input(SimulatorInput.Z_LIMIT)
+            self.assertEqual(engine.home_leg.stage, "debounce")
+            contact_z = engine.position[2]
+            for _ in range(2):
+                clock.return_value += engine.motion.duration + 0.01
+                self.session.poll()
+            self.assertEqual(self.read_until(lambda line: line.startswith("ALARM:"))[-1], "ALARM:8")
+            self.assertAlmostEqual(engine.position[2], contact_z - engine.settings[27])
+
+    def test_reset_interrupts_homing_with_the_reset_alarm(self):
+        with patch("simulator_session.monotonic", return_value=100):
+            self.socket.sendall(b"$HZ\n?\x18")
+            replies = self.read_until(lambda line: line == "ALARM:6")
+            self.assertTrue(replies[0].startswith("<Home|"))
+            self.assertTrue(any(line.startswith("GrblHAL ") for line in replies))
+            self.assertTrue(self.status().startswith("<Alarm|"))
 
     def test_door_restore_waits_for_spindle_and_coolant(self):
         self.command("M3 S1200")

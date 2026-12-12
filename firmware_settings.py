@@ -7,6 +7,7 @@ import math
 
 HAL_TYPES = {0: "bool", 1: "bitfield", 2: "xbitfield", 4: "bitfield", 5: "integer", 6: "float"}
 PROFILE_AXIS_MASK = 0b1111
+HOMING_GROUP_SETTINGS = range(44, 50)
 STARTUP_LINE_LIMIT = 68
 TOOL_TABLE_SIZE = 32
 
@@ -75,7 +76,9 @@ SETTINGS = {
     20: Setting(1, "Soft limits", 0, 3, maximum=1),
     21: Setting(1, "Hard limits", 2, 3, format="Enable,Strict mode", maximum=3),
     22: Setting(75, "Homing cycle", 2, 11,
-                format="Enable,Enable single axis commands,Require homing on startup,Set machine origin to 0,N/A,N/A,Override locks,Keep homed status on reset", maximum=2047),
+                format=("Enable,Enable single axis commands,Require homing on startup,Set machine origin to 0,"
+                        "Shared switches,Allow manual,Override locks,Keep homed status on reset,"
+                        "Use limit switches,Per-axis feed rates,Startup blocks after homing"), maximum=2047),
     23: Setting(3, "Homing direction invert", 4, 11, maximum=PROFILE_AXIS_MASK),
     24: Setting(150, "Homing locate feed rate", 6, 11, "mm/min", "###0.0", 1),
     25: Setting(4300, "Homing search seek rate", 6, 11, "mm/min", "###0.0", 1),
@@ -93,6 +96,9 @@ SETTINGS = {
     44: Setting(4, "Axes homing, first phase", 4, 11, maximum=PROFILE_AXIS_MASK),
     45: Setting(3, "Axes homing, second phase", 4, 11, maximum=PROFILE_AXIS_MASK),
     46: Setting(0, "Axes homing, third phase", 4, 11, maximum=PROFILE_AXIS_MASK),
+    47: Setting(0, "Axes homing, fourth phase", 4, 11, maximum=PROFILE_AXIS_MASK),
+    48: Setting(0, "Axes homing, fifth phase", 4, 11, maximum=PROFILE_AXIS_MASK),
+    49: Setting(0, "Axes homing, sixth phase", 4, 11, maximum=PROFILE_AXIS_MASK),
     56: Setting(5, "Parking pull-out distance", 6, 13, "mm", "###0.0", 0, 1000),
     57: Setting(100, "Parking pull-out rate", 6, 13, "mm/min", "####0.0", 0.001),
     58: Setting(-5, "Parking target", 6, 13, "mm", "-###0.0", -100000, 100000),
@@ -116,6 +122,8 @@ for index, axis in enumerate("XYZ"):
     SETTINGS[120 + index] = Setting(750, f"{axis} acceleration", 6, group, "mm/sec^2", "####0.000", 0.001, 100000)
     SETTINGS[130 + index] = Setting((810, 855, 120)[index], f"{axis} maximum travel", 6, group,
                                     "mm", "####0.000", 0.001, 100000)
+    SETTINGS[180 + index] = Setting(150, f"{axis} homing locate feed rate", 6, group, "mm/min", "###0.0", 1)
+    SETTINGS[190 + index] = Setting(4300, f"{axis} homing seek rate", 6, group, "mm/min", "###0.0", 1)
 
 
 def read_state(path):
@@ -136,6 +144,10 @@ def read_state(path):
         if type(value) not in (float, int) or not setting.validate(value):
             raise ValueError(f"Invalid saved value for ${number}.")
         defaults[number] = value
+    for first, shared in ((180, 24), (190, 25)):
+        for number in range(first, first + 3):
+            if str(number) not in stored:
+                defaults[number] = defaults[shared]
     for index, offset in enumerate(coordinates):
         if (not isinstance(offset, list) or len(offset) != 3
                 or any(type(value) not in (float, int) or not math.isfinite(value) for value in offset)):

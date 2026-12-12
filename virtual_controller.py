@@ -8,7 +8,8 @@ import math
 import re
 from time import monotonic
 
-from firmware_settings import GROUPS, SETTINGS, STARTUP_LINE_LIMIT, TOOL_TABLE_SIZE, Tool, read_state, write_state
+from firmware_settings import (GROUPS, HOMING_GROUP_SETTINGS, SETTINGS, STARTUP_LINE_LIMIT,
+                               TOOL_TABLE_SIZE, Tool, read_state, write_state)
 from gcode import (ARC_PLANES, PARAMETER_ASSIGNMENT, Arc, CommandError, NUMBER, Spline, compile_macro, expand, literal,
                    parameter_key, parameter_value, strip_comments, words)
 
@@ -186,6 +187,13 @@ class ParkingLeg:
 
 
 @dataclass(frozen=True)
+class HomingLeg:
+    axes: int
+    stage: str
+    feed: float = 0.0
+
+
+@dataclass(frozen=True)
 class AuxiliaryOutput:
     analog: bool
     port: int
@@ -320,6 +328,10 @@ class VirtualController:
         self.planner = deque()
         self.planning = False
         self.home_phases = deque()
+        self.home_switch_missing = 0
+        self.home_leg = None
+        self.home_contacts = {}
+        self.home_search_end = {}
         self.motion_phases = deque()
         self.parking_legs = deque()
         self.motion = None
@@ -380,6 +392,9 @@ class VirtualController:
         self.startup_block = None
         self.planner.clear()
         self.home_phases.clear()
+        self.home_leg = None
+        self.home_contacts.clear()
+        self.home_search_end.clear()
         self.motion_phases.clear()
         self.phase_program_flow = None
         self.pending_tool = None
@@ -423,12 +438,13 @@ class VirtualController:
 
     @property
     def home_groups(self):
-        return tuple(int(self.settings[number]) & XYZ_MASK for number in (44, 45, 46))
+        return tuple(int(self.settings[number]) & XYZ_MASK for number in HOMING_GROUP_SETTINGS)
 
     @property
     def homed(self):
-        first, second, third = self.home_groups
-        axes = first | second | third
+        axes = 0
+        for group in self.home_groups:
+            axes |= group
         return axes != 0 and self.homed_mask & axes == axes
 
     def bounds(self):
@@ -442,7 +458,10 @@ class VirtualController:
         # changing the saved electrical polarity does not change contact state.
         physical = 0
         for i, (low, high) in enumerate(self.bounds()):
-            if SimulatorInput(i + 1) in self.inputs or self.position[i] <= low or self.position[i] >= high:
+            geometric = self.position[i] <= low or self.position[i] >= high
+            if self.home_leg is not None and self.home_switch_missing & (1 << i):
+                geometric = False
+            if SimulatorInput(i + 1) in self.inputs or geometric:
                 physical |= 1 << i
         return physical
 
@@ -473,11 +492,25 @@ class VirtualController:
                 if active and not idle_ignored:
                     self.start_door_hold(now)
             elif control in (SimulatorInput.X_LIMIT, SimulatorInput.Y_LIMIT, SimulatorInput.Z_LIMIT):
-                if self.hard_limits_enabled and self.limit_mask() and not self.is_homing():
+                if self.is_homing() and active and self.home_leg.stage in ("seek", "locate"):
+                    axis = int(control) - 1
+                    if self.home_leg.axes & (1 << axis) and axis not in self.home_contacts:
+                        self.move_homing_axes(now)
+                elif self.hard_limits_enabled and self.limit_mask() and not self.is_homing():
                     self.raise_alarm(1)
             elif (self.motion and self.motion.kind == "Probe"
                   and self.probe_pin() != self.motion.probe_away):
                 self.finish_probe(True, now)
+
+    def set_homing_switch_available(self, axis, available):
+        """Enable or suppress the automatic homing contact on one virtual axis."""
+        if not isinstance(axis, str) or len(axis) != 1 or axis not in AXES:
+            raise ValueError("Homing switch axis must be X, Y, or Z.")
+        bit = 1 << AXES.index(axis)
+        if available:
+            self.home_switch_missing &= ~bit
+        else:
+            self.home_switch_missing |= bit
 
     def set_auxiliary_input(self, port, value, *, analog=False):
         port = self.auxiliary_port(port)
@@ -553,8 +586,11 @@ class VirtualController:
         elif byte == 0x89:
             self.single_block = not self.single_block
         elif byte == 0x18:
+            homing = self.is_homing()
             self.reset()
             self.emit(BANNER)
+            if homing:
+                self.raise_alarm(6)
         elif byte == 0x19 and not self.is_homing():
             self.cancel_commands()
             self.modal = Modal(workspace=self.modal.workspace, tool=self.modal.tool, selected_tool=self.modal.tool,
@@ -995,7 +1031,7 @@ class VirtualController:
     def raise_alarm(self, number):
         self.cancel_commands()
         self.alarm = number
-        if number in (1, 6, 7, 8, 9, 10):
+        if number in (1, 6, 10):
             self.homed_mask = 0
         self.modal.spindle, self.modal.coolant = 5, 0
         self.spindle_stopped = False
@@ -1103,7 +1139,7 @@ class VirtualController:
         self.position = motion.target
         self.motion = None
         if motion.kind == "Home":
-            self.next_home_phase(now)
+            self.finish_homing_move(now)
         elif motion.kind == "Parking":
             self.next_parking_leg(now)
         elif motion.event == "hard limit":
@@ -1211,32 +1247,21 @@ class VirtualController:
         if not self.homing_mask:
             self.raise_alarm(9)
             return
-        if any(SimulatorInput(axis + 1) in self.inputs and self.homing_mask & 1 << axis for axis in range(3)):
+        limits = self.bounds()
+        if any(mask & (1 << axis) and self.settings[27] >= high - low
+               for mask in masks for axis, (low, high) in enumerate(limits)):
             self.raise_alarm(8)
             return
-
-        point = self.position
-        limits = self.bounds()
-        direction = int(self.settings[23])
         for mask in masks:
-            switch = list(point)
-            release = list(point)
-            for i, (low, high) in enumerate(limits):
-                if not mask & (1 << i):
-                    continue
-                pull_off = self.settings[27]
-                if pull_off >= high - low:
-                    self.raise_alarm(8)
-                    return
-                negative = bool(direction & (1 << i))
-                switch[i] = low if negative else high
-                release[i] = self.home_release(i)
-            debounce = self.settings[26] / 1000
-            self.home_phases.extend(((tuple(switch), self.settings[25], None), (tuple(switch), 0, debounce),
-                                     (tuple(release), self.settings[25], None)))
-            self.home_phases.extend(((tuple(switch), self.settings[24], None), (tuple(switch), 0, debounce),
-                                     (tuple(release), self.settings[24], None)) * int(self.settings[43]))
-            point = tuple(release)
+            first_axis = (mask & -mask).bit_length() - 1
+            per_axis = int(self.settings[22]) & 512
+            seek = self.settings[190 + first_axis if per_axis else 25]
+            feed = self.settings[180 + first_axis if per_axis else 24]
+            self.home_phases.extend((HomingLeg(mask, "seek", seek), HomingLeg(mask, "debounce"),
+                                     HomingLeg(mask, "pull-off", seek)))
+            locate = (HomingLeg(mask, "locate", feed), HomingLeg(mask, "debounce"), HomingLeg(mask, "pull-off", seek))
+            self.home_phases.extend(locate * int(self.settings[43]))
+            self.home_phases.append(HomingLeg(mask, "calibrate"))
         self.alarm = 0
         self.next_home_phase(now)
 
@@ -1245,16 +1270,84 @@ class VirtualController:
         return low + self.settings[27] if int(self.settings[23]) & (1 << axis) else high - self.settings[27]
 
     def next_home_phase(self, now):
-        if self.home_phases:
-            target, feed, duration = self.home_phases.popleft()
-            self.start_motion(target, feed, "Home", now, duration=duration)
-        elif self.limit_mask() & self.homing_mask:
+        while self.home_phases:
+            leg = self.home_phases.popleft()
+            self.home_leg = leg
+            axes = [axis for axis in range(3) if leg.axes & (1 << axis)]
+            if leg.stage == "calibrate":
+                self.position = tuple(self.home_release(axis) if axis in axes else value
+                                      for axis, value in enumerate(self.position))
+                self.homed_mask |= leg.axes
+                continue
+            if leg.stage == "debounce":
+                self.start_motion(self.position, 0, "Home", now, duration=self.settings[26] / 1000)
+            elif leg.stage == "pull-off":
+                target = list(self.position)
+                for axis in axes:
+                    direction = -self.home_direction(axis)
+                    target[axis] = self.home_contacts[axis] + direction * self.settings[27]
+                    low, high = self.bounds()[axis]
+                    if not low < target[axis] < high:
+                        self.raise_alarm(8)
+                        return
+                self.start_motion(tuple(target), leg.feed * math.sqrt(len(axes)), "Home", now)
+            else:
+                self.home_contacts.clear()
+                self.home_search_end = {}
+                for axis in axes:
+                    direction = self.home_direction(axis)
+                    edge = self.bounds()[axis][int(direction > 0)]
+                    delta = edge - self.position[axis]
+                    if leg.stage == "locate" and abs(delta) > self.settings[27] * 10:
+                        edge = self.position[axis] + math.copysign(self.settings[27] * 10, delta)
+                    self.home_search_end[axis] = edge
+                self.move_homing_axes(now)
+            return
+        self.home_leg = None
+        self.respond()
+        if self.homing_all:
+            self.schedule_startup()
+
+    def home_direction(self, axis):
+        return -1 if int(self.settings[23]) & (1 << axis) else 1
+
+    def homing_contact(self, axis):
+        if SimulatorInput(axis + 1) in self.inputs:
+            return True
+        if self.home_switch_missing & (1 << axis):
+            return False
+        direction = self.home_direction(axis)
+        edge = self.bounds()[axis][int(direction > 0)]
+        return abs(edge - self.position[axis]) <= 1e-9
+
+    def move_homing_axes(self, now):
+        self.motion = None
+        for axis in self.home_search_end:
+            if axis not in self.home_contacts and self.homing_contact(axis):
+                self.home_contacts[axis] = self.position[axis]
+        remaining = {axis: abs(end - self.position[axis]) for axis, end in self.home_search_end.items()
+                     if axis not in self.home_contacts}
+        if not remaining:
+            self.next_home_phase(now)
+            return
+        distance = min(remaining.values())
+        if distance <= 1e-9:
+            self.raise_alarm(9)
+            return
+        target = list(self.position)
+        for axis, travel in remaining.items():
+            end = self.home_search_end[axis]
+            target[axis] = end if travel == distance else target[axis] + math.copysign(distance, end - target[axis])
+        self.start_motion(tuple(target), self.home_leg.feed * math.sqrt(len(remaining)), "Home", now)
+
+    def finish_homing_move(self, now):
+        leg = self.home_leg
+        if leg.stage in ("seek", "locate"):
+            self.move_homing_axes(now)
+        elif leg.stage == "pull-off" and any(self.homing_contact(axis) for axis in self.home_contacts):
             self.raise_alarm(8)
         else:
-            self.homed_mask |= self.homing_mask
-            self.respond()
-            if self.homing_all:
-                self.schedule_startup()
+            self.next_home_phase(now)
 
     def execute(self, command, now):
         if not command:
@@ -1411,19 +1504,24 @@ class VirtualController:
             return
         if self.check_position is not None:
             raise CommandError(8)
+        if number in (24, 25) and int(self.settings[22]) & 512:
+            raise CommandError(53)
         value = float(value)
         if not setting.validate(value):
             raise CommandError(52)
         if self.settings[number] == value:
             return
         settings = {**self.settings, number: value}
+        if number in (24, 25):
+            first = 180 if number == 24 else 190
+            settings.update(dict.fromkeys(range(first, first + 3), value))
         write_state(self.state_path, settings, self.offsets, self.references, self.startup, self.tools)
         self.settings = settings
         if number == 32 and value != 2:
             if self.modal.css:
                 self.modal.speed = self.spindle_rpm(self.modal)
             self.modal.css = self.modal.diameter_mode = False
-        if number in (22, 23, 44, 45, 46, 130, 131, 132):
+        if number in (22, 23, 130, 131, 132) or number in HOMING_GROUP_SETTINGS:
             self.homed_mask = 0
             if self.alarm in (0, 11):
                 self.alarm = 11 if self.homing_required else 0
