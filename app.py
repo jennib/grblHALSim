@@ -32,8 +32,9 @@ INPUT_LABELS = {
     SimulatorInput.ESTOP: "E-stop",
     SimulatorInput.FEED_HOLD: "Feed hold",
     SimulatorInput.CYCLE_START: "Cycle start",
+    SimulatorInput.SAFETY_DOOR: "Safety door",
 }
-LATCHED_INPUTS = tuple(control for control in SimulatorInput if control <= SimulatorInput.ESTOP)
+LATCHED_INPUTS = (*tuple(control for control in SimulatorInput if control <= SimulatorInput.ESTOP), SimulatorInput.SAFETY_DOOR)
 PLATE_CORNERS = {"Bottom left": (1, 1), "Bottom right": (-1, 1),
                  "Top left": (1, -1), "Top right": (-1, -1)}
 PLATE_REFERENCES = ("Under tool", "Spoilboard")
@@ -186,7 +187,7 @@ class SimulatorApp:
         self.label(inputs, "Simulated inputs", size=11, bold=True).pack(anchor="w", pady=(0, 5))
         input_rows = (
             (SimulatorInput.X_LIMIT, SimulatorInput.Y_LIMIT, SimulatorInput.Z_LIMIT, SimulatorInput.PROBE),
-            (SimulatorInput.ESTOP, SimulatorInput.FEED_HOLD, SimulatorInput.CYCLE_START),
+            (SimulatorInput.ESTOP, SimulatorInput.FEED_HOLD, SimulatorInput.CYCLE_START, SimulatorInput.SAFETY_DOOR),
         )
         self.input_buttons = {}
         for row in input_rows:

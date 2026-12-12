@@ -44,7 +44,7 @@ class Setting:
                                    self.minimum, self.maximum, 0, 0)))
 
 
-GROUPS = {1: (0, "General"), 3: (0, "Limits"), 11: (0, "Homing"), 12: (0, "Probing"),
+GROUPS = {1: (0, "General"), 3: (0, "Limits"), 11: (0, "Homing"), 12: (0, "Probing"), 13: (0, "Safety door"),
           14: (0, "Jogging"), 35: (0, "Stepper"), 43: (0, "Axes"),
           44: (43, "X-axis"), 45: (43, "Y-axis"), 46: (43, "Z-axis")}
 DESCRIPTIONS = {
@@ -87,9 +87,17 @@ SETTINGS = {
     32: Setting(0, "Mode of operation", 5, 1, format="Normal,Laser mode,Lathe mode", maximum=2),
     39: Setting(1, "Enable legacy RT commands", 0, 1, maximum=1),
     40: Setting(1, "Limit jog commands", 0, 14, maximum=1),
+    41: Setting(0, "Parking cycle", 2, 13, format="Enable,Enable parking override control,Deactivate on init", maximum=7),
+    42: Setting(2, "Parking axis", 5, 13, format="X,Y,Z", maximum=2),
+    43: Setting(1, "Homing passes", 5, 11, format="##0", minimum=1, maximum=128),
     44: Setting(4, "Axes homing, first phase", 4, 11, maximum=PROFILE_AXIS_MASK),
     45: Setting(3, "Axes homing, second phase", 4, 11, maximum=PROFILE_AXIS_MASK),
     46: Setting(0, "Axes homing, third phase", 4, 11, maximum=PROFILE_AXIS_MASK),
+    56: Setting(5, "Parking pull-out distance", 6, 13, "mm", "###0.0", 0, 1000),
+    57: Setting(100, "Parking pull-out rate", 6, 13, "mm/min", "####0.0", 0.001),
+    58: Setting(-5, "Parking target", 6, 13, "mm", "-###0.0", -100000, 100000),
+    59: Setting(500, "Parking fast rate", 6, 13, "mm/min", "####0.0", 0.001),
+    61: Setting(0, "Safety door options", 1, 13, format="Ignore when idle,Keep coolant on", maximum=3),
     65: Setting(0, "Probing options", 1, 12, format="N/A,Apply soft limits", maximum=3),
     341: Setting(1, "Tool change mode", 5, 1, format="##0", maximum=4),
     342: Setting(30, "Tool change probing distance", 6, 1, "mm", "##0.000", 0.001, 1000),
@@ -97,6 +105,8 @@ SETTINGS = {
     344: Setting(200, "Tool change probe seek rate", 6, 1, "mm/min", "###0.0", 0.001),
     345: Setting(200, "Tool change probe pull-off rate", 6, 1, "mm/min", "###0.0", 0.001),
     384: Setting(0, "Disable G92 persistence", 0, 1, maximum=1),
+    392: Setting(4, "Safety door spindle on delay", 6, 13, "seconds", "###0.0", 0, 120),
+    393: Setting(1, "Safety door coolant on delay", 6, 13, "seconds", "###0.0", 0, 120),
 }
 
 for index, axis in enumerate("XYZ"):

@@ -50,7 +50,7 @@ PLANNED_CODES = PLANNER_MOTION | {17, 18, 19, 20, 21, 40, 53, 61, 90, 91, 91.1, 
 LEGACY_REALTIME = {ord("?"), ord("!"), ord("~")}
 REALTIME = {0x18, 0x19, *range(0x80, 0x86), 0x87, 0x88, 0x89,
             *range(0x90, 0xA0), 0xA0, 0xA1, 0xA3}
-OVERRIDE_CODES = {48, 49, 50, 51, 53}
+OVERRIDE_CODES = {48, 49, 50, 51, 53, 56}
 AUXILIARY_CODES = set(range(62, 69))
 MODAL_STATE_CODES = {70, 71, 72, 73}
 AUXILIARY_PORTS = 4
@@ -68,6 +68,7 @@ class SimulatorInput(IntEnum):
     ESTOP = 4
     FEED_HOLD = 5
     CYCLE_START = 6
+    SAFETY_DOOR = 7
 
 
 class PlannerBarrier(Exception):
@@ -150,6 +151,7 @@ class Modal:
     feed_hold: bool = True
     tool_offset_active: bool = False
     tool_offset: tuple = ZERO
+    parking_enabled: bool = True
 
 
     @property
@@ -173,6 +175,14 @@ class MotionPhase:
     dwell: float = 0.0
     spindle_off: bool = False
     spindle_multiplier: float | None = None
+
+
+@dataclass(frozen=True)
+class ParkingLeg:
+    target: tuple
+    feed: float
+    delay: float = 0.0
+    powered: bool = False
 
 
 @dataclass(frozen=True)
@@ -311,6 +321,7 @@ class VirtualController:
         self.planning = False
         self.home_phases = deque()
         self.motion_phases = deque()
+        self.parking_legs = deque()
         self.motion = None
         self.held_at = None
         self.auto_status_interval = 0
@@ -327,7 +338,7 @@ class VirtualController:
         self.cancel_commands()
         self.overrides = [100, 100, 100]
         self.spindle_stopped = False
-        self.modal = Modal()
+        self.modal = Modal(parking_enabled=int(self.settings[41]) & 6 != 6)
         self.drill_cycle = None
         self.modal_snapshot = None
         self.modal_macro = None
@@ -351,6 +362,8 @@ class VirtualController:
         self.optional_stop = False
         self.single_block = False
         if not self.alarm:
+            if self.door_open and not int(self.settings[61]) & 1:
+                self.start_door_hold(monotonic())
             self.schedule_startup()
 
     def cancel_commands(self):
@@ -379,6 +392,11 @@ class VirtualController:
         self.motion = None
         self.held_at = None
         self.door_active = False
+        self.door_stage = ""
+        self.door_powered = False
+        self.door_suspended_motion = None
+        self.parking_origin = self.parking_waypoint = self.parking_destination = None
+        self.parking_legs.clear()
 
     def disconnect(self):
         # A sender session owns the pending input stream, but settings and offsets
@@ -432,6 +450,10 @@ class VirtualController:
         return SimulatorInput.PROBE in self.inputs or (
             self.plate is not None and self.plate.contact(self.position, self.position) is not None)
 
+    @property
+    def door_open(self):
+        return SimulatorInput.SAFETY_DOOR in self.inputs
+
     def set_input(self, control, active=True):
         now = monotonic()
         self.tick(now)
@@ -446,6 +468,10 @@ class VirtualController:
                 self.inputs.discard(control)
             if control == SimulatorInput.ESTOP and active:
                 self.raise_alarm(10)
+            elif control == SimulatorInput.SAFETY_DOOR:
+                idle_ignored = int(self.settings[61]) & 1 and self.motion is None and self.held_at is None
+                if active and not idle_ignored:
+                    self.start_door_hold(now)
             elif control in (SimulatorInput.X_LIMIT, SimulatorInput.Y_LIMIT, SimulatorInput.Z_LIMIT):
                 if self.hard_limits_enabled and self.limit_mask() and not self.is_homing():
                     self.raise_alarm(1)
@@ -521,12 +547,7 @@ class VirtualController:
         elif byte == 0x83:
             self.emit(self.modal_report())
         elif byte == 0x84 and not self.alarm and self.check_position is None and self.pending_tool is None:
-            if self.is_homing():
-                self.raise_alarm(7)
-            else:
-                self.door_active = True
-                if self.held_at is None:
-                    self.held_at = now
+            self.start_door_hold(now)
         elif byte == 0x88:
             self.optional_stop = not self.optional_stop
         elif byte == 0x89:
@@ -546,7 +567,12 @@ class VirtualController:
                     and self.motion.spindle_multiplier is None):
                 self.held_at = now
         elif byte in (ord("~"), 0x81):
-            if self.tool_change_phase == "waiting" and self.suspended_stream is not None and self.motion is None:
+            if self.door_active:
+                if not self.door_open and self.door_stage == "parked":
+                    self.begin_door_restore(now)
+            elif self.door_open:
+                return
+            elif self.tool_change_phase == "waiting" and self.suspended_stream is not None and self.motion is None:
                 mode = self.settings[341]
                 if mode == 3:
                     self.begin_tool_sequence(self.toolsetter_approach(), "approach", now)
@@ -555,14 +581,7 @@ class VirtualController:
                 else:
                     self.restore_after_tool_change(now)
             elif self.held_at is not None:
-                if self.motion:
-                    self.motion.start += now - self.held_at
-                    self.motion.last_update = now
-                    self.apply_auxiliary_outputs(self.motion.outputs)
-                    self.motion.outputs = ()
-                self.held_at = None
-                self.spindle_stopped = False
-                self.door_active = False
+                self.resume_held_motion(now)
         elif byte == 0x85 and self.motion and self.motion.kind == "Jog":
             self.motion = None
             self.held_at = None
@@ -585,6 +604,89 @@ class VirtualController:
         elif byte == 0xA3 and self.tool_change_phase == "waiting" and self.suspended_stream is None:
             self.suspended_stream = (self.commands, self.line, self.line_overflow, self.line_ending)
             self.commands, self.line, self.line_overflow, self.line_ending = deque(), bytearray(), False, 0
+
+    def resume_held_motion(self, now):
+        self.held_at = None
+        self.rebase_motion_clock(now)
+        if self.motion:
+            self.apply_auxiliary_outputs(self.motion.outputs)
+            self.motion.outputs = ()
+        self.spindle_stopped = False
+
+    def start_door_hold(self, now):
+        if self.alarm or self.check_position is not None:
+            return
+        if self.is_homing():
+            self.raise_alarm(7)
+            return
+        if self.door_active:
+            if self.door_stage == "restore":
+                self.motion = None
+                self.parking_legs.clear()
+                self.begin_door_retract(now)
+            return
+        self.door_active = True
+        self.held_at = now if self.held_at is None else self.held_at
+        self.door_suspended_motion, self.motion = self.motion, None
+        if self.door_suspended_motion and self.door_suspended_motion.kind == "Jog":
+            self.door_suspended_motion = None
+        self.parking_origin = self.position
+        axis = int(self.settings[42])
+        target = self.settings[58]
+        low, high = self.bounds()[axis]
+        if (int(self.settings[41]) & 1 and self.modal.parking_enabled and self.settings[32] != 1
+                and self.homed_mask & (1 << axis) and low < target < high and self.position[axis] < target):
+            coordinates = list(self.position)
+            coordinates[axis] = min(target, coordinates[axis] + self.settings[56])
+            self.parking_waypoint = tuple(coordinates)
+            coordinates[axis] = target
+            self.parking_destination = tuple(coordinates)
+        self.begin_door_retract(now, powered=True)
+
+    def begin_door_retract(self, now, powered=False):
+        self.door_stage = "retract"
+        self.door_powered = False
+        if self.parking_destination is not None:
+            axis = int(self.settings[42])
+            if self.position[axis] < self.parking_waypoint[axis]:
+                self.parking_legs.append(ParkingLeg(self.parking_waypoint, self.settings[57], powered=powered))
+            self.parking_legs.append(ParkingLeg(self.parking_destination, self.settings[59]))
+        self.next_parking_leg(now)
+
+    def begin_door_restore(self, now):
+        self.door_stage = "restore"
+        if self.parking_waypoint is not None:
+            self.parking_legs.append(ParkingLeg(self.parking_waypoint, self.settings[59]))
+        spindle_delay = self.settings[392] if self.modal.spindle != 5 else 0
+        coolant_delay = self.settings[393] if self.modal.coolant and not int(self.settings[61]) & 2 else 0
+        if spindle_delay or coolant_delay:
+            self.parking_legs.append(ParkingLeg(self.parking_waypoint or self.position, 0,
+                                                delay=spindle_delay + coolant_delay, powered=True))
+        if self.parking_waypoint is not None:
+            self.parking_legs.append(ParkingLeg(self.parking_origin, self.settings[57], powered=True))
+        self.next_parking_leg(now)
+
+    def next_parking_leg(self, now):
+        while self.parking_legs:
+            leg = self.parking_legs.popleft()
+            self.door_powered = leg.powered
+            if leg.delay:
+                self.start_motion(self.position, 0, "Parking", now, duration=leg.delay)
+                return
+            if leg.target != self.position:
+                axis = int(self.settings[42])
+                self.start_motion(leg.target, min(leg.feed, self.settings[110 + axis]), "Parking", now,
+                                  acceleration=self.settings[120 + axis])
+                return
+        if self.door_stage == "retract":
+            self.door_stage = "parked"
+            self.door_powered = False
+        else:
+            self.door_stage = ""
+            self.door_active = self.door_powered = False
+            self.motion, self.door_suspended_motion = self.door_suspended_motion, None
+            self.parking_origin = self.parking_waypoint = self.parking_destination = None
+            self.resume_held_motion(now)
 
     def complete_tool_change(self):
         saved, line, overflow, ending = self.suspended_stream
@@ -753,16 +855,21 @@ class VirtualController:
         if self.tool_change_phase == "waiting" and not self.alarm:
             mode = "Tool"
         if self.door_active:
-            mode = "Door:0"
+            substate = {"retract": 2, "restore": 3}.get(self.door_stage, int(self.door_open))
+            mode = f"Door:{substate}"
         limits = self.limit_mask()
         pins = "".join(axis for index, axis in enumerate(AXES) if limits & (1 << index))
         if self.probe_pin():
             pins += "P"
         if SimulatorInput.ESTOP in self.inputs:
             pins += "E"
+        if self.door_open:
+            pins += "D"
         scale = 25.4 if self.settings[13] else 1.0
-        feed = self.motion.feed * self.motion_override() / scale if self.motion and self.held_at is None else 0.0
-        spindle_active = (self.modal.spindle != 5 and self.pending_tool is None and not self.spindle_stopped and not self.door_active
+        running = self.motion and (self.held_at is None or self.motion.kind == "Parking")
+        feed = self.motion.feed * self.motion_override() / scale if running else 0.0
+        spindle_active = (self.modal.spindle != 5 and self.pending_tool is None and not self.spindle_stopped
+                          and (not self.door_active or self.door_powered)
                           and not (self.motion and self.motion.spindle_off))
         multiplier = self.motion.spindle_multiplier if self.motion else None
         speed = self.spindle_rpm(self.modal) * (abs(multiplier) if multiplier is not None else self.overrides[2] / 100) if spindle_active else 0
@@ -788,7 +895,8 @@ class VirtualController:
             fields.append(f"WCO:{self.coordinates(work)}")
         if options & 64:
             fields.append("Ov:" + ",".join(map(str, self.overrides)))
-            coolant = self.modal.coolant if self.pending_tool is None and not self.door_active else 0
+            coolant_on = not self.door_active or self.door_powered or int(self.settings[61]) & 2
+            coolant = self.modal.coolant if self.pending_tool is None and coolant_on else 0
             clockwise = (self.modal.spindle == 3) != (multiplier is not None and multiplier < 0)
             accessory = ("S" if clockwise else "C") if spindle_active else ""
             accessory += ("F" if coolant & FLOOD else "") + ("M" if coolant & MIST else "")
@@ -982,7 +1090,7 @@ class VirtualController:
 
     def advance(self, now):
         motion = self.motion
-        if motion is None or self.held_at is not None:
+        if motion is None or self.held_at is not None and motion.kind != "Parking":
             return
         rate = self.playback_rate * self.motion_override()
         if motion.override_kind == "css_feed":
@@ -996,6 +1104,8 @@ class VirtualController:
         self.motion = None
         if motion.kind == "Home":
             self.next_home_phase(now)
+        elif motion.kind == "Parking":
+            self.next_parking_leg(now)
         elif motion.event == "hard limit":
             self.raise_alarm(1)
         elif motion.kind == "Sequence":
@@ -1081,6 +1191,9 @@ class VirtualController:
         return f"[PRB:{self.coordinates(self.probe_position)}:{int(self.probe_success)}]"
 
     def begin_homing(self, command, now):
+        if self.door_open:
+            self.start_door_hold(now)
+            raise CommandError(13)
         if not self.homing_enabled:
             raise CommandError(5)
         if SimulatorInput.ESTOP in self.inputs:
@@ -1120,8 +1233,9 @@ class VirtualController:
                 release[i] = self.home_release(i)
             debounce = self.settings[26] / 1000
             self.home_phases.extend(((tuple(switch), self.settings[25], None), (tuple(switch), 0, debounce),
-                                     (tuple(release), self.settings[25], None), (tuple(switch), self.settings[24], None),
-                                     (tuple(switch), 0, debounce), (tuple(release), self.settings[24], None)))
+                                     (tuple(release), self.settings[25], None)))
+            self.home_phases.extend(((tuple(switch), self.settings[24], None), (tuple(switch), 0, debounce),
+                                     (tuple(release), self.settings[24], None)) * int(self.settings[43]))
             point = tuple(release)
         self.alarm = 0
         self.next_home_phase(now)
@@ -1237,6 +1351,8 @@ class VirtualController:
                 raise CommandError(9)
             self.alarm = 0
             self.emit("[MSG:Caution: Unlocked]")
+            if self.door_open and not int(self.settings[61]) & 1:
+                self.start_door_hold(now)
         elif command in ("$RST=$", "$RST=#", "$RST=*"):
             if self.check_position is not None:
                 raise CommandError(8)
@@ -1468,6 +1584,8 @@ class VirtualController:
                 modal.spindle_override = enabled != 0
             elif setting == 53:
                 modal.feed_hold = enabled != 0
+            elif setting == 56 and int(self.settings[41]) & 2:
+                modal.parking_enabled = enabled != 0
         for code in m_codes:
             if code in (3, 4, 5):
                 modal.spindle = int(code)
@@ -1540,6 +1658,9 @@ class VirtualController:
             modal.tool_offset = ZERO
             modal.tool_offset_active = False
         if tool_change:
+            if self.door_open and self.check_position is None:
+                self.start_door_hold(now)
+                raise CommandError(13)
             if self.check_position is not None:
                 modal.tool = modal.selected_tool
             elif automatic_change:
@@ -2060,6 +2181,9 @@ class VirtualController:
             self.drill_cycle = cycle
 
     def begin_motion_sequence(self, phases, now):
+        if self.door_open and self.check_position is None:
+            self.start_door_hold(now)
+            raise CommandError(13)
         if self.settings[20] and self.homed and any(
                 not low <= value <= high for phase in phases for value, (low, high) in zip(phase.target, self.bounds())):
             if self.check_position is not None:
@@ -2118,6 +2242,11 @@ class VirtualController:
             self.respond()
 
     def begin_gcode_motion(self, modal, axes, values, g_codes, now, jog, outputs=()):
+        if self.door_open and self.check_position is None and not (jog and int(self.settings[61]) & 1):
+            if self.planning:
+                raise PlannerBarrier
+            self.start_door_hold(now)
+            raise CommandError(13)
         mode = 1 if jog else modal.motion
         if (mode in PROBE_MODES or mode in SYNCHRONIZED_MODES) and not axes:
             raise CommandError(26)

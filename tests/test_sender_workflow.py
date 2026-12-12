@@ -503,6 +503,8 @@ class SenderWorkflow(unittest.TestCase):
         self.assertIn("[PARAM:_value=42]", self.command("$#=_VALUE"))
 
     def test_software_safety_door_holds_motion_and_accessories_until_cycle_start(self):
+        self.command("$392=0")
+        self.command("$393=0")
         self.command("G53 G0 X60 Y60 Z-30")
         self.command("M3 S1200")
         self.command("M8")
@@ -521,6 +523,96 @@ class SenderWorkflow(unittest.TestCase):
             self.assertIn("|A:SF", resumed)
             clock.return_value = 104
             self.assertIn("MPos:80.000,60.000,-30.000", self.status())
+
+    def test_physical_door_parks_and_reparks_without_losing_queued_motion(self):
+        self.command("$H")
+        for setting in ("$41=3", "$56=4", "$57=600", "$59=1200", "$392=0", "$393=0"):
+            self.command(setting)
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.command("M3 S1200")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock, patch("virtual_controller.monotonic", clock):
+            self.socket.sendall(b"G91 G1 X20 F600\nX10\n?")
+            self.read_until(lambda line: line.startswith("<"))
+            clock.return_value = 100.5
+            engine.set_input(SimulatorInput.SAFETY_DOOR)
+            retracting = self.status()
+            self.assertTrue(retracting.startswith("<Door:2|"), retracting)
+            self.assertIn("|Pn:D|", retracting)
+            self.assertIn("|A:S", retracting)
+            paused_x = engine.position[0]
+
+            def finish_leg():
+                clock.return_value += engine.motion.duration + 0.01
+                return self.status()
+
+            finish_leg()
+            parked = finish_leg()
+            self.assertTrue(parked.startswith("<Door:1|"), parked)
+            self.assertIn(",-5.000|", parked)
+            self.assertNotIn("|A:S", parked)
+            self.assertEqual(self.status(b"~?"), parked)
+            engine.set_input(SimulatorInput.SAFETY_DOOR, False)
+            self.assertTrue(self.status().startswith("<Door:0|"))
+            self.assertTrue(self.status(b"~?").startswith("<Door:3|"))
+
+            clock.return_value += 0.2
+            engine.set_input(SimulatorInput.SAFETY_DOOR)
+            self.assertTrue(self.status().startswith("<Door:2|"))
+            self.assertTrue(finish_leg().startswith("<Door:1|"))
+            engine.set_input(SimulatorInput.SAFETY_DOOR, False)
+            self.assertTrue(self.status(b"~?").startswith("<Door:3|"))
+            finish_leg()
+            self.assertTrue(finish_leg().startswith("<Run|"))
+            self.assertAlmostEqual(engine.position[0], paused_x)
+            self.assertAlmostEqual(engine.position[2], -30)
+            clock.return_value += 4
+            self.assertIn("MPos:90.000,60.000,-30.000", self.status())
+
+    def test_door_parking_override_and_unhomed_axis_skip_parking(self):
+        self.command("$41=3")
+        self.command("G53 G0 X60 Y60 Z-30")
+        engine = self.session.engine
+        engine.set_input(SimulatorInput.SAFETY_DOOR)
+        self.assertTrue(self.status().startswith("<Door:1|"))
+        self.assertIn(",-30.000|", self.status())
+        engine.set_input(SimulatorInput.SAFETY_DOOR, False)
+        self.status(b"~?")
+        self.command("$H")
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.command("M56 P0")
+        engine.set_input(SimulatorInput.SAFETY_DOOR)
+        self.assertTrue(self.status().startswith("<Door:1|"))
+        self.assertIn(",-30.000|", self.status())
+
+    def test_homing_locate_pass_count_and_door_alarm(self):
+        self.command("$43=0", "error:52")
+        self.command("$43=3")
+        with patch("simulator_session.monotonic", return_value=100) as clock, patch("virtual_controller.monotonic", clock):
+            self.socket.sendall(b"$HZ\n?")
+            self.assertTrue(self.read_until(lambda line: line.startswith("<"))[-1].startswith("<Home|"))
+            phases = self.session.engine.home_phases
+            locate_feed = self.session.engine.settings[24]
+            self.assertEqual(sum(feed == locate_feed and duration is None for _, feed, duration in phases), 6)
+            self.session.engine.set_input(SimulatorInput.SAFETY_DOOR)
+            self.assertEqual(self.read_until(lambda line: line.startswith("ALARM:"))[-1], "ALARM:7")
+
+    def test_door_restore_waits_for_spindle_and_coolant(self):
+        self.command("M3 S1200")
+        self.command("M8")
+        self.command("$392=0.5")
+        self.command("$393=0.25")
+        self.session.engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.assertTrue(self.status(b"\x84?").startswith("<Door:0|"))
+            restoring = self.status(b"~?")
+            self.assertTrue(restoring.startswith("<Door:3|"))
+            self.assertIn("|A:SF", restoring)
+            clock.return_value = 100.7
+            self.assertTrue(self.status().startswith("<Door:3|"))
+            clock.return_value = 100.8
+            self.assertTrue(self.status().startswith("<Idle|"))
 
     def test_manual_tool_change_suspends_and_restores_stream(self):
         self.command("T7 M6", "error:46")
