@@ -40,8 +40,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build macOS app
         run: |
-          brew install python-tk@3.14
-          "$(brew --prefix python@3.14)/bin/python3.14" -m venv .build-venv
+          curl --fail --silent --show-error --location --retry 3 \
+            https://www.python.org/ftp/python/3.14.11/python-3.14.11-macos11.pkg -o python.pkg
+          echo 'ce89b7aaf6567e80fb08ff2e99626c5779ebf40cba81bcae477060a4b7eefbf9  python.pkg' | shasum -a 256 -c -
+          sudo installer -pkg python.pkg -target /
+          /Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14 -m venv .build-venv
           source .build-venv/bin/activate
           python -c 'import tkinter'
           python -m pip install PyInstaller==6.22.3
