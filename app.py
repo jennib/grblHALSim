@@ -38,7 +38,8 @@ LATCHED_INPUTS = (*tuple(control for control in SimulatorInput if control <= Sim
 PLATE_CORNERS = {"Bottom left": (1, 1), "Bottom right": (-1, 1),
                  "Top left": (1, -1), "Top right": (-1, -1)}
 PLATE_REFERENCES = ("Under tool", "Spoilboard")
-PLAYBACK_OPTIONS = {f"{rate}×": rate for rate in (1, 2, 4, 12)}
+PLAYBACK_MIN = 1
+PLAYBACK_MAX = 12
 
 
 def load_settings():
@@ -57,8 +58,11 @@ class SimulatorApp:
         self.active_inputs = set()
         self.settings = load_settings()
         self.port = tk.StringVar(value=self.settings.get("port", DEFAULT_PORT))
-        playback = f"{self.settings.get('playback_rate', 1)}×"
-        self.playback = tk.StringVar(value=playback if playback in PLAYBACK_OPTIONS else "1×")
+        rate = self.settings.get("playback_rate", PLAYBACK_MIN)
+        if type(rate) is not int or not PLAYBACK_MIN <= rate <= PLAYBACK_MAX:
+            rate = PLAYBACK_MIN
+        self.playback = tk.IntVar(value=rate)
+        self.playback_label = tk.StringVar(value=f"{rate}×")
         self.endpoint = tk.StringVar()
         self.corner = tk.StringVar(value="Bottom left")
         self.plate_xy = tk.StringVar(value="10")
@@ -138,6 +142,19 @@ class SimulatorApp:
         self.action.configure(width=5)
         self.action.grid(row=0, column=6, padx=(7, 6))
         self.button(toolbar, "Licenses", self.show_licenses).grid(row=0, column=7)
+
+        playback_row = tk.Frame(toolbar, bg=PANEL)
+        playback_row.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(8, 0))
+        self.label(playback_row, "Playback speed", bold=True).pack(side="left")
+        self.label(playback_row, textvariable=self.playback_label, color=ACCENT,
+                   size=14, bold=True, width=4).pack(side="right")
+        tk.Scale(
+            playback_row, from_=PLAYBACK_MIN, to=PLAYBACK_MAX, orient="horizontal",
+            resolution=1, showvalue=False, variable=self.playback, command=self.update_playback,
+            bg=PANEL, troughcolor=FIELD, activebackground=ACCENT, relief="flat", bd=0,
+            width=14, sliderlength=24, highlightthickness=1, highlightbackground=PANEL,
+            highlightcolor=ACCENT,
+        ).pack(side="left", fill="x", expand=True, padx=12)
 
         self.build_readout(layout)
 
@@ -244,11 +261,6 @@ class SimulatorApp:
         activity_header.pack(fill="x", pady=(0, 5))
         self.label(activity_header, "Activity", size=11, bold=True).pack(side="left")
         self.button(activity_header, "Clear", self.clear_activity).pack(side="right")
-        playback = ttk.Combobox(activity_header, textvariable=self.playback, values=tuple(PLAYBACK_OPTIONS),
-                                state="readonly", width=4)
-        playback.pack(side="right", padx=(4, 8))
-        playback.bind("<<ComboboxSelected>>", self.update_playback)
-        self.label(activity_header, "Playback", size=9, color=MUTED).pack(side="right")
         console = tk.Frame(activity, bg=FIELD, highlightbackground=BORDER, highlightthickness=1)
         console.pack(fill="both", expand=True)
         scroll = ttk.Scrollbar(console)
@@ -432,8 +444,9 @@ class SimulatorApp:
         else:
             self.start()
 
-    def update_playback(self, _event=None):
-        rate = PLAYBACK_OPTIONS[self.playback.get()]
+    def update_playback(self, _value):
+        rate = self.playback.get()
+        self.playback_label.set(f"{rate}×")
         if self.session:
             self.session.engine.set_playback_rate(rate)
         self.save_settings(playback_rate=rate)
@@ -449,7 +462,7 @@ class SimulatorApp:
 
         try:
             self.session = SimulatorSession(port, on_activity=self.log,
-                                            playback_rate=PLAYBACK_OPTIONS[self.playback.get()])
+                                            playback_rate=self.playback.get())
         except OSError as error:
             self.show_error(f"Could not start the simulator. {error}")
             return

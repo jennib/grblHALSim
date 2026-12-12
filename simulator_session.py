@@ -11,8 +11,17 @@ from virtual_controller import BANNER, SimulatorInput, VirtualController
 
 ROOT = Path(__file__).resolve().parent
 FROZEN = getattr(sys, "frozen", False)
-DATA_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-            / "grblHAL Simulator" if FROZEN and sys.platform == "win32" else ROOT / ".simulator")
+def data_directory():
+    if FROZEN and sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "grblHAL Simulator"
+    if FROZEN and sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "grblHAL Simulator"
+    if ROOT == Path("/usr/share/grblhal-simulator"):
+        return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "grblhal-simulator"
+    return ROOT / ".simulator"
+
+
+DATA_DIR = data_directory()
 DEFAULT_PORT = 23 if sys.platform == "win32" else 2323
 CHUNK_SIZE = 4096
 OUTPUT_HIGH_WATER = 65536

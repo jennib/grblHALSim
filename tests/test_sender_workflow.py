@@ -305,6 +305,28 @@ class SenderWorkflow(unittest.TestCase):
             clock.return_value = 118
             self.assertTrue(self.status().startswith("<Idle|MPos:81.280,749.500,-32.540|"))
 
+    def test_rapid_to_seam_plunge_carries_feed_through_the_junction(self):
+        self.command("$H")
+        self.command("G10 L2 P1 Z-94.986")
+        self.command("G53 G0 X81.28 Y749.5 Z-95.908354")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(
+                b"\x96N14 G0 Z25.4\nN15 G0 X80.65 Y749.5\nN17 G1 Z-1.616646 F60\n"
+                b"N18 G1 X80.65 Y4.45 Z-2.539 F20320\n?"
+            )
+            self.read_until(lambda line: line.startswith("<Run|"))
+            lift, traverse, plunge, _ = (engine.motion, *engine.planner)
+            self.assertGreater(lift.profile.exit, 0)
+            self.assertAlmostEqual(traverse.profile.exit * 0.5, plunge.profile.entry)
+            self.assertAlmostEqual(plunge.profile.entry * 60, 60)
+            clock.return_value += (lift.duration + traverse.duration) / 0.5 + 0.001
+            report = self.status()
+            self.assertIn("|Ln:17|", report)
+            self.assertIn("|FS:60,0|", report)
+            self.assertLess(engine.position[2], -69.586)
+
     def test_arcs_check_mode_and_extended_offsets(self):
         self.command("G53 G0 X60 Y60 Z-30")
         self.command("G91 G3 X20 Z-5 I10 J0 F600")

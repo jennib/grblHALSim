@@ -13,7 +13,7 @@ The controller saves firmware settings and G54–G59.3 offsets in `.simulator/<p
 
 The DRO shows machine coordinates and coordinates in the active work offset, in millimeters. The X, Y, and Z limit indicators light up when their switches are triggered, including during homing. The **Activity** pane shows sender commands, alarms, and local input changes.
 
-**Playback** starts at `1×` for real-time motion. Select `2×`, `4×`, or `12×` for a faster preview. Straight-line moves use the configured axis rates and acceleration, with an acceleration and braking ramp for each move. The sender's feed readout stays in machine units regardless of playback speed.
+The **Playback speed** slider in the top toolbar defaults to `1×` for real-time motion. Drag it up to `12×` for a faster preview. Straight-line moves use the configured axis rates and acceleration, with an acceleration and braking ramp for each move. The sender's feed readout stays in machine units regardless of playback speed.
 
 ## Simulate a limit
 
@@ -61,6 +61,13 @@ Set `$32=1` for virtual laser mode. `M3` models constant power and `M4` scales p
 The simulator uses continuous time. Remaining compatibility work includes firmware step and encoder timing, rotary axes, and hardware or plugin interfaces beyond the virtual profiles.
 
 ## Build and test
+
+The [Build packages workflow](.github/workflows/packages.yml) builds a Windows x64
+EXE, separate Apple Silicon and Intel DMGs, and a Debian package for any architecture
+with Python 3.11 or newer and Tkinter. Download the packages from the workflow run's
+artifacts. The DMGs are built without Developer ID signing or notarization.
+
+Build the Debian package locally with `python3 packaging/build-deb.py`.
 
 ```powershell
 py -3.14 -m unittest discover -s tests

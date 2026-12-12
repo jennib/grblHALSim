@@ -72,9 +72,10 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(self.app.port_entry.cget("state"), "normal")
 
     def test_sender_motion_updates_readout_and_live_limit_indicator(self):
-        self.app.playback.set("12×")
-        self.app.update_playback()
+        self.app.playback.set(12)
+        self.app.update_playback("12")
         self.assertEqual(self.app.session.engine.playback_rate, 12)
+        self.assertEqual(self.app.playback_label.get(), "12×")
         settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
         self.assertEqual(settings["playback_rate"], 12)
         client = self.enterContext(socket.create_connection(("127.0.0.1", self.port), timeout=1))

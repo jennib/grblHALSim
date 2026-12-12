@@ -648,7 +648,7 @@ class VirtualController:
                 self.set_override(0, byte - 0x90, now)
             elif byte < 0x99:
                 self.overrides[1] = (100, 50, 25, 5)[byte - 0x95]
-                self.rebase_motion_clock(now)
+                self.update_override_timing(now)
             else:
                 self.set_override(2, byte - 0x99, now)
         elif byte == 0x9E and self.held_at is not None and self.modal.spindle != 5:
@@ -855,7 +855,12 @@ class VirtualController:
             return
         value = self.overrides[index] + OVERRIDE_ADJUSTMENTS[adjustment] if adjustment else 100
         self.overrides[index] = max(10, min(200, value))
+        self.update_override_timing(now)
+
+    def update_override_timing(self, now):
         self.rebase_motion_clock(now)
+        if self.motion and self.motion.kind == "Move" and self.planner:
+            self.replan_moves(self.held_at if self.held_at is not None else now)
 
     def coordinates(self, position):
         scale = 25.4 if self.settings[13] else 1.0
@@ -1129,17 +1134,18 @@ class VirtualController:
         self.playback_rate = rate
         self.rebase_motion_clock(now)
 
-    def motion_override(self):
-        if self.motion.override_kind:
-            index = 1 if self.motion.override_kind == "rapid" else 0
+    def motion_override(self, motion=None):
+        motion = self.motion if motion is None else motion
+        if motion.override_kind:
+            index = 1 if motion.override_kind == "rapid" else 0
             factor = self.overrides[index] / 100
-            if self.motion.override_kind == "feed_per_revolution":
+            if motion.override_kind == "feed_per_revolution":
                 factor *= self.overrides[2] / 100
-            elif self.motion.override_kind == "css_feed":
+            elif motion.override_kind == "css_feed":
                 rpm = min(self.spindle_rpm(self.modal) * self.overrides[2] / 100, self.modal.css_limit, self.settings[30])
-                return min(factor * rpm * self.modal.feed_per_revolution, self.motion.rate_limit) / self.motion.peak_feed
+                return min(factor * rpm * self.modal.feed_per_revolution, motion.rate_limit) / motion.peak_feed
             # Use the block's programmed rate to keep override changes continuous when replanning.
-            return min(factor, self.motion.rate_limit / self.motion.peak_feed)
+            return min(factor, motion.rate_limit / motion.peak_feed)
         return 1.0
 
     def rebase_motion_clock(self, now):
@@ -1177,17 +1183,16 @@ class VirtualController:
             self.apply_auxiliary_outputs(motion.outputs)
             motion.outputs = ()
 
-    def junction_speed(self, incoming, outgoing):
-        if (incoming.override_kind != outgoing.override_kind or incoming.event or outgoing.event
-                or not incoming.profile or not outgoing.profile):
+    def junction_speed(self, incoming, outgoing, incoming_rate, outgoing_rate):
+        if incoming.event or outgoing.event:
             return 0.0
         first, second = incoming.direction(end=True), outgoing.direction()
         cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(first, second))))
         sine = math.sqrt((1 + cosine) / 2)
-        speed = min(incoming.top_speed, outgoing.top_speed)
+        speed = min(incoming.top_speed * incoming_rate, outgoing.top_speed * outgoing_rate)
         if sine >= 1 - 1e-9:
             return speed
-        acceleration = min(incoming.acceleration, outgoing.acceleration)
+        acceleration = min(incoming.acceleration * incoming_rate**2, outgoing.acceleration * outgoing_rate**2)
         return min(speed, math.sqrt(acceleration * self.settings[11] * sine / (1 - sine)))
 
     def replan_moves(self, now):
@@ -1198,17 +1203,25 @@ class VirtualController:
         progress = active.progress()
         if progress >= 1.0:
             return
-        entry = active.profile.sample(active.elapsed)[1]
-        speeds = [entry, *(self.junction_speed(a, b) for a, b in zip(moves, moves[1:])), 0.0]
+        # Compare junction speeds in machine time, then convert back to each block's profile time.
+        rates = [self.motion_override(move) for move in moves]
+        entry = active.profile.sample(active.elapsed)[1] * rates[0]
+        speeds = [entry, *(self.junction_speed(a, b, first, second)
+                           for a, b, first, second in zip(moves, moves[1:], rates, rates[1:])), 0.0]
         distances = [active.length * (1 - progress), *(move.length for move in self.planner)]
         for index in range(len(moves) - 1, 0, -1):
-            reachable = math.sqrt(speeds[index + 1]**2 + 2 * moves[index].acceleration * distances[index])
+            reachable = math.sqrt(speeds[index + 1]**2 + 2 * moves[index].acceleration * rates[index]**2 * distances[index])
             speeds[index] = min(speeds[index], reachable)
+        # An override can arrive too late to fit a new deceleration into the active block.
+        if speeds[0]**2 - speeds[1]**2 > 2 * active.acceleration * rates[0]**2 * distances[0] + 1e-9:
+            return
         for index, move in enumerate(moves):
-            reachable = math.sqrt(speeds[index]**2 + 2 * move.acceleration * distances[index])
+            rate = rates[index]
+            reachable = math.sqrt(speeds[index]**2 + 2 * move.acceleration * rate**2 * distances[index])
             speeds[index + 1] = min(speeds[index + 1], reachable)
-            if index or not math.isclose(move.profile.exit, speeds[index + 1], abs_tol=1e-12):
-                move.set_profile(now, 0.0 if index else progress, speeds[index], speeds[index + 1])
+            exit_speed = speeds[index + 1] / rate
+            if index or not math.isclose(move.profile.exit, exit_speed, abs_tol=1e-12):
+                move.set_profile(now, 0.0 if index else progress, speeds[index] / rate, exit_speed)
 
     def advance(self, now):
         motion = self.motion
