@@ -2,7 +2,7 @@
 
 import ast
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tarfile
 
 
@@ -14,6 +14,13 @@ INSTALL_DIR = f"usr/share/{PACKAGE}"
 def tar_archive(files):
     archive = BytesIO()
     with tarfile.open(fileobj=archive, mode="w:xz", format=tarfile.USTAR_FORMAT) as tar:
+        directories = {parent for name, _, _ in files for parent in PurePosixPath(name).parents}
+        for directory in sorted(directories - {PurePosixPath(".")}):
+            entry = tarfile.TarInfo(f"./{directory}")
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            entry.uname = entry.gname = "root"
+            tar.addfile(entry)
         for name, contents, mode in files:
             entry = tarfile.TarInfo(f"./{name}")
             entry.size = len(contents)
