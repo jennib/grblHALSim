@@ -103,6 +103,7 @@ SETTINGS = {
     57: Setting(100, "Parking pull-out rate", 6, 13, "mm/min", "####0.0", 0.001),
     58: Setting(-5, "Parking target", 6, 13, "mm", "-###0.0", -100000, 100000),
     59: Setting(500, "Parking fast rate", 6, 13, "mm/min", "####0.0", 0.001),
+    60: Setting(2, "Program end actions", 1, 1, format="Reset overrides,Select G54", maximum=3),
     61: Setting(0, "Safety door options", 1, 13, format="Ignore when idle,Keep coolant on", maximum=3),
     65: Setting(0, "Probing options", 1, 12, format="N/A,Apply soft limits", maximum=3),
     341: Setting(1, "Tool change mode", 5, 1, format="##0", maximum=4),

@@ -773,6 +773,74 @@ class SenderWorkflow(unittest.TestCase):
         self.command("M5")
         self.assertNotIn("|A:", self.status())
 
+    def test_constant_laser_power_is_bound_to_each_queued_cut(self):
+        self.command("$32=1")
+        self.command("$30=1000")
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.command("M3 S150")
+        self.assertIn("|FS:0,0|", self.status())
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"G91 G1 X10 F600 S200\nX10 S600\nG0 X10 S900\n?")
+            replies = self.read_until(lambda line: line.startswith("<"))
+            self.assertEqual(replies[:-1], ["ok", "ok", "ok"])
+            self.assertIn("|FS:0,200|", replies[-1])
+            self.assertGreater(engine.motion.profile.exit, 0)
+            clock.return_value += engine.motion.duration + 0.01
+            self.assertIn(",600|", self.status())
+            clock.return_value += engine.motion.duration
+            rapid = self.status()
+            self.assertTrue(rapid.startswith("<Run|"))
+            self.assertNotIn("|A:S", rapid)
+            self.assertEqual(engine.laser_output()[1], 0)
+            clock.return_value += engine.motion.duration
+            self.assertIn("|FS:0,0|", self.status())
+        self.command("G1")
+        self.assertIn("|FS:0,900|", self.status())
+        self.command("S0")
+        self.assertIn("|FS:0,0|", self.status())
+
+    def test_dynamic_laser_power_scales_with_feed_and_cuts_off_on_hold(self):
+        self.command("$32=1")
+        self.command("$30=1000")
+        self.command("$120=100")
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.command("M4 S800")
+        engine = self.session.engine
+        engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock, patch("virtual_controller.monotonic", clock):
+            self.socket.sendall(b"G91 G1 X20 F600\n?")
+            self.assertIn("|FS:0,0|", self.read_until(lambda line: line.startswith("<"))[-1])
+            clock.return_value = 100.05
+            self.assertIn("|FS:300,400|", self.status())
+            engine.set_playback_rate(2)
+            self.assertIn("|FS:300,400|", self.status())
+            self.assertIn("|FS:300,440|", self.status(b"\x9a?"))
+            held = self.status(b"!?")
+            self.assertTrue(held.startswith("<Hold:0|"))
+            self.assertIn("|FS:0,0|", held)
+            clock.return_value = 101
+            self.assertIn("|FS:300,440|", self.status(b"~?"))
+            clock.return_value = 104
+            self.assertIn("|FS:0,0|", self.status())
+        self.command("G95", "error:20")
+
+    def test_program_end_actions_select_wcs_and_reset_overrides_independently(self):
+        self.command("$60=0")
+        self.command("G55 M3 S500")
+        self.assertIn("Ov:110,50,110", self.status(b"\x91\x96\x9a?"))
+        self.assertIn("[MSG:Pgm End]", self.command("M2"))
+        kept = self.status()
+        self.assertIn("WCS:G55", kept)
+        self.assertIn("Ov:110,50,110", kept)
+        self.assertIn("|FS:0,0|", kept)
+        self.command("$60=3")
+        self.command("M30")
+        restored = self.status()
+        self.assertIn("WCS:G54", restored)
+        self.assertIn("Ov:100,100,100", restored)
+
     def test_auxiliary_outputs_synchronize_to_motion_start(self):
         self.command("G53 G0 X60 Y60 Z-30")
         engine = self.session.engine

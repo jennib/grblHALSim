@@ -36,6 +36,8 @@ The simulator supports linear motion, circular and helical interpolation in all 
 
 The motion queue acknowledges regular moves on acceptance. Its look-ahead uses `$11` to calculate junction speeds between eligible queued moves. `G4 P0` waits for queued motion to finish. Numbered blocks report the executing line in `Ln:` when enabled by `$10`. The simulator models G73, G81–G83, G85, G86, and G89 canned cycles with G98 and G99 retract modes.
 
+`$60` controls whether program end (`M2` or `M30`) resets the feed, rapid, and spindle overrides or selects G54. Its two bits configure those actions independently.
+
 `$N0` and `$N1` store startup blocks that run after an unlocked reset or successful full homing. G92 offsets persist by default and can be suspended or restored with G92.2 and G92.3. Set `$384=1` for volatile G92 offsets.
 
 G-code expressions support named and numbered parameters, bracketed arithmetic, comparisons, and common math functions. Use `$#=<name or number>` to inspect a parameter. Put `P<number>.macro` files in the `macros` directory next to that port's `controller.json`. Call them with G65 or M98, or use G66 and G67 to enable and cancel a modal macro. The simulator supports nested calls, repeat counts, O-word conditionals and loops, and M70–M73 modal state operations.
@@ -49,6 +51,8 @@ The 32-entry virtual tool table supports G10 L1, L10, and L11, plus G43, G43.1, 
 M62–M68 expose four virtual ports per input and output type. Immediate writes take effect when parsed. Synchronized writes take effect when the next programmed move starts. Tests and integrations can set inputs with `VirtualController.set_auxiliary_input`. M66 results appear in `#5399` and the status report.
 
 The default profile is a three-axis mill. Set `$32=2` for lathe mode with G7/G8 diameter and radius programming, G96/G97 spindle modes, and G76 multi-pass threading. G96 models the changing spindle RPM at the current radius and supports a maximum RPM in the D word. G76 models progressive cuts, spring passes, and entry and exit tapers in G18.
+
+Set `$32=1` for virtual laser mode. `M3` models constant power and `M4` scales power with the simulated cutting feed. Consecutive motion blocks can carry different `S` values through the queue. The speed value in `FS:` reports simulated laser power and drops to zero during rapids, feed holds, and safety-door holds. Desktop playback speed affects how fast the simulation runs, while the simulated feed and laser power use machine units.
 
 The simulator uses continuous time. Remaining compatibility work includes firmware step and encoder timing, rotary axes, and hardware or plugin interfaces beyond the virtual profiles.
 

@@ -22,6 +22,7 @@ WORKSPACES = (54, 55, 56, 57, 58, 59, 59.1, 59.2, 59.3)
 PROBE_MODES = (38.2, 38.3, 38.4, 38.5)
 CANNED_CYCLES = {73, 81, 82, 83, 85, 86, 89}
 SYNCHRONIZED_MODES = {33, 33.1, 76}
+LASER_CUT_MODES = {1, 2, 3, 5, 5.1}
 PLANNER_MOTION = {0, 1, 2, 3, 5, 5.1, 80}
 NON_MODAL_CODES = {4, 10, 28, 28.1, 30, 30.1, 53, 92, 92.1, 92.2, 92.3}
 BANNER = "GrblHAL 1.1f ['$' or '$HELP' for help]"
@@ -194,6 +195,13 @@ class HomingLeg:
 
 
 @dataclass(frozen=True)
+class LaserBlock:
+    mode: int
+    power: float
+    programmed_feed: float
+
+
+@dataclass(frozen=True)
 class AuxiliaryOutput:
     analog: bool
     port: int
@@ -281,6 +289,7 @@ class Motion:
     outputs: tuple = ()
     last_update: float = 0.0
     line_number: int = 0
+    laser: LaserBlock | None = None
 
     @property
     def feed(self):
@@ -845,6 +854,28 @@ class VirtualController:
         limit = min(modal.css_limit, self.settings[30])
         return min(limit, modal.css_speed / (math.tau * radius)) if radius else limit
 
+    def laser_output(self):
+        """Return the simulated spindle mode and power currently delivered by the laser."""
+        modal = self.modal
+        if (self.alarm or self.held_at is not None or self.door_active or self.check_position is not None
+                or self.pending_tool is not None or self.spindle_stopped):
+            return modal.spindle, 0.0
+        if self.motion and self.motion.kind != "Dwell":
+            block = self.motion.laser
+            if block is None:
+                return modal.spindle, 0.0
+            mode, power = block.mode, block.power
+            if mode == 4:
+                power *= self.motion.feed * self.motion_override() / block.programmed_feed
+        elif modal.motion in LASER_CUT_MODES and modal.spindle == 3:
+            mode, power = 3, modal.speed
+        else:
+            return modal.spindle, 0.0
+        if mode == 5 or power <= 0:
+            return mode, 0.0
+        power *= self.overrides[2] / 100
+        return mode, min(self.settings[30], max(self.settings[31], power))
+
     def expression_parameters(self):
         modal = self.modal
         offset = self.work_offset(modal.workspace)
@@ -908,9 +939,13 @@ class VirtualController:
                           and (not self.door_active or self.door_powered)
                           and not (self.motion and self.motion.spindle_off))
         multiplier = self.motion.spindle_multiplier if self.motion else None
+        spindle_mode = self.modal.spindle
         speed = self.spindle_rpm(self.modal) * (abs(multiplier) if multiplier is not None else self.overrides[2] / 100) if spindle_active else 0
         if self.modal.css:
             speed = min(speed, self.modal.css_limit, self.settings[30])
+        if self.settings[32] == 1:
+            spindle_mode, speed = self.laser_output()
+            spindle_active = speed > 0
         options = 511 if full else int(self.settings[10])
         work = self.work_offset(self.modal.workspace)
         position = f"MPos:{self.coordinates(self.position)}" if options & 1 else (
@@ -933,7 +968,7 @@ class VirtualController:
             fields.append("Ov:" + ",".join(map(str, self.overrides)))
             coolant_on = not self.door_active or self.door_powered or int(self.settings[61]) & 2
             coolant = self.modal.coolant if self.pending_tool is None and coolant_on else 0
-            clockwise = (self.modal.spindle == 3) != (multiplier is not None and multiplier < 0)
+            clockwise = (spindle_mode == 3) != (multiplier is not None and multiplier < 0)
             accessory = ("S" if clockwise else "C") if spindle_active else ""
             accessory += ("F" if coolant & FLOOD else "") + ("M" if coolant & MIST else "")
             if accessory:
@@ -1066,7 +1101,7 @@ class VirtualController:
 
     def start_motion(self, target, feed, kind, now, event="", duration=None, acceleration=None,
                      path=None, fraction=1.0, probe_away=False, override_kind="", rate_limit=math.inf,
-                     outputs=()):
+                     outputs=(), laser=None):
         if self.check_position is not None:
             self.position = target
             return
@@ -1077,7 +1112,7 @@ class VirtualController:
         motion = Motion(self.position, target, now, max(1e-9, duration), feed, kind, event,
                         path=path, path_fraction=fraction, probe_away=probe_away,
                         override_kind=override_kind, rate_limit=rate_limit, length=length,
-                        acceleration=acceleration or 0.0, top_speed=feed / 60, last_update=now)
+                        acceleration=acceleration or 0.0, top_speed=feed / 60, last_update=now, laser=laser)
         if kind == "Move":
             motion.outputs = (*self.next_outputs, *outputs)
             self.next_outputs = ()
@@ -1194,11 +1229,16 @@ class VirtualController:
             if self.check_position is None:
                 self.held_at = now
             return
+        actions = int(self.settings[60])
         self.modal = replace(self.modal, motion=1, plane=17, absolute=True, feed_mode=94,
-                             workspace=0, spindle=5, coolant=0, feed_override=True, spindle_override=True, feed_hold=True)
+                             workspace=0 if actions & 2 else self.modal.workspace, spindle=5, coolant=0,
+                             speed=self.spindle_rpm(self.modal), css=False, feed_override=True, spindle_override=True,
+                             feed_hold=True, parking_enabled=int(self.settings[41]) & 6 != 6)
         self.modal_macro = None
         self.stream_program = False
         if self.check_position is None:
+            if actions & 1:
+                self.overrides[:] = (100, 100, 100)
             self.emit("[MSG:Pgm End]")
 
     def finish_probe(self, success, now, miss_allowed=False, program_flow=None):
@@ -1538,6 +1578,17 @@ class VirtualController:
                 f"{lathe}M{modal.spindle} {coolant} T{modal.tool} "
                 f"F{feed:g} S{speed:g}]")
 
+    def laser_sync_required(self, g_codes, values):
+        if self.settings[32] != 1 or self.modal.spindle == 5 or set(values).intersection(AXES):
+            return False
+        motion = next((code for code in g_codes if code in MOTION_CODES), self.modal.motion)
+        if motion in (2, 3) and set(values).intersection("IJKR"):
+            return False
+        cutting = motion in LASER_CUT_MODES
+        previous_cutting = self.modal.motion in LASER_CUT_MODES
+        return ("S" in values and values["S"] != self.modal.speed
+                or self.modal.spindle == 3 and cutting != previous_cutting)
+
     def execute_gcode(self, command, now, jog=False):
         if self.alarm:
             raise CommandError(9)
@@ -1561,6 +1612,7 @@ class VirtualController:
         planning_codes = {62, 63, 64, 65, 67, 68}
         if self.planning and (self.modal.css or not planning_codes.issuperset(m_codes) or not PLANNED_CODES.issuperset(g_codes)
                               or "S" in values and self.modal.feed_mode == 95
+                              or self.laser_sync_required(g_codes, values)
                               or self.modal.motion not in PLANNER_MOTION and not PLANNER_MOTION.intersection(g_codes)):
             raise PlannerBarrier
         if set(g_codes).intersection((65, 66, 67)) or 98 in m_codes or 99 in m_codes:
@@ -1611,6 +1663,8 @@ class VirtualController:
             raise CommandError(36)
 
         modal = replace(self.modal, feed_mode=94) if jog else replace(self.modal)
+        if self.settings[32] == 1 and set(g_codes).intersection(SYNCHRONIZED_MODES | {95}):
+            raise CommandError(20)
         if set(g_codes).intersection((7, 8, 76, 96, 97)) and self.settings[32] != 2:
             raise CommandError(20)
         if "D" in values and 96 not in g_codes:
@@ -2346,6 +2400,8 @@ class VirtualController:
             self.start_door_hold(now)
             raise CommandError(13)
         mode = 1 if jog else modal.motion
+        if self.settings[32] == 1 and (mode in SYNCHRONIZED_MODES or mode != 0 and modal.feed_mode == 95):
+            raise CommandError(20)
         if (mode in PROBE_MODES or mode in SYNCHRONIZED_MODES) and not axes:
             raise CommandError(26)
         if (not axes and mode not in (2, 3)) or (jog and "F" not in values) or mode == 80:
@@ -2471,9 +2527,11 @@ class VirtualController:
             override = "css_feed" if modal.css else "feed_per_revolution"
         else:
             override = "feed"
+        laser = (LaserBlock(modal.spindle, modal.speed, commanded_feed)
+                 if self.settings[32] == 1 and mode in LASER_CUT_MODES and kind == "Move" else None)
         self.start_motion(destination, feed, kind, now, event, acceleration=acceleration, path=path, fraction=fraction,
                           probe_away=probe_away, override_kind=override if kind == "Move" else "",
-                          rate_limit=rate_limit, outputs=outputs)
+                          rate_limit=rate_limit, outputs=outputs, laser=laser)
         return kind == "Move"
 
     def begin_spindle_sequence(self, modal, target, values, now):
