@@ -47,7 +47,8 @@ MODAL_GROUPS = (MOTION_CODES, {17, 18, 19}, {20, 21}, {40}, {61}, WORKSPACES,
 OVERRIDE_ADJUSTMENTS = (0, 10, -10, 1, -1)
 PLANNER_CAPACITY = 15
 PLANNED_CODES = PLANNER_MOTION | {17, 18, 19, 20, 21, 40, 53, 61, 90, 91, 91.1, 93, 94, 95, *WORKSPACES}
-REALTIME = {ord("?"), ord("!"), ord("~"), 0x18, 0x19, *range(0x80, 0x86), 0x87, 0x88, 0x89,
+LEGACY_REALTIME = {ord("?"), ord("!"), ord("~")}
+REALTIME = {0x18, 0x19, *range(0x80, 0x86), 0x87, 0x88, 0x89,
             *range(0x90, 0xA0), 0xA0, 0xA1, 0xA3}
 OVERRIDE_CODES = {48, 49, 50, 51, 53}
 AUXILIARY_CODES = set(range(62, 69))
@@ -261,6 +262,7 @@ class Motion:
     top_speed: float = 0.0
     outputs: tuple = ()
     last_update: float = 0.0
+    line_number: int = 0
 
     @property
     def feed(self):
@@ -330,6 +332,7 @@ class VirtualController:
         self.modal_snapshot = None
         self.modal_macro = None
         self.phase_program_flow = None
+        self.sequence_line_number = 0
         self.temporary_offset = ZERO if self.settings[384] else self.references[92]
         self.probe_position = ZERO
         self.probe_workspace = 0
@@ -357,6 +360,8 @@ class VirtualController:
             self.pop_macro()
         self.line.clear()
         self.line_overflow = False
+        self.line_ending = 0
+        self.stream_program = False
         self.commands.clear()
         self.startup_commands.clear()
         self.startup_block = None
@@ -474,19 +479,40 @@ class VirtualController:
 
     def receive(self, data, now):
         for byte in data:
-            if byte in REALTIME:
+            if byte in REALTIME or byte in LEGACY_REALTIME and (self.settings[39] or not self.legacy_character_is_text()):
                 self.realtime(byte, now)
             elif byte in (10, 13):
-                if self.line or self.line_overflow:
-                    self.commands.append(None if self.line_overflow else self.line.decode("ascii"))
-                    self.line.clear()
-                    self.line_overflow = False
-                    self.tick(now)
+                if not self.line and not self.line_overflow and self.line_ending and byte != self.line_ending:
+                    self.line_ending = 0
+                    continue
+                self.line_ending = byte
+                self.commands.append(None if self.line_overflow else self.line.decode("ascii"))
+                self.line.clear()
+                self.line_overflow = False
+                self.tick(now)
+                self.line_ending = byte
+            elif byte in (8, 127):
+                if self.line and not self.line_overflow:
+                    self.line.pop()
             elif 32 <= byte < 127 or byte == 9:
                 if len(self.line) >= 256:
                     self.line_overflow = True
                 else:
                     self.line.append(byte)
+
+    def legacy_character_is_text(self):
+        line = self.line.lstrip()
+        if line.startswith((b"$", b"[")):
+            return True
+        in_comment = False
+        for byte in line:
+            if byte == ord(";") and not in_comment:
+                return False
+            if byte == ord("("):
+                in_comment = True
+            elif byte == ord(")"):
+                in_comment = False
+        return in_comment
 
     def realtime(self, byte, now):
         self.advance(now)
@@ -557,16 +583,17 @@ class VirtualController:
             if self.motion is None or self.motion.kind != "Jog":
                 self.modal.coolant ^= FLOOD if byte == 0xA0 else MIST
         elif byte == 0xA3 and self.tool_change_phase == "waiting" and self.suspended_stream is None:
-            self.suspended_stream = (self.commands, self.line, self.line_overflow)
-            self.commands, self.line, self.line_overflow = deque(), bytearray(), False
+            self.suspended_stream = (self.commands, self.line, self.line_overflow, self.line_ending)
+            self.commands, self.line, self.line_overflow, self.line_ending = deque(), bytearray(), False, 0
 
     def complete_tool_change(self):
-        saved, line, overflow = self.suspended_stream
+        saved, line, overflow, ending = self.suspended_stream
         saved.extend(self.commands)
         self.commands = saved
         if line:
             self.line = line + self.line
         self.line_overflow |= overflow
+        self.line_ending = ending if not self.line else 0
         self.modal.tool = self.pending_tool
         self.pending_tool = self.suspended_stream = None
         self.tool_change_phase = self.tool_return_position = None
@@ -751,6 +778,8 @@ class VirtualController:
             active_block = self.motion is not None and self.motion.kind == "Move"
             rx_used = len(self.line) + sum(len(line) + 1 if line is not None else 257 for line in self.commands)
             fields.append(f"Bf:{PLANNER_CAPACITY - len(self.planner) - active_block},{max(0, 128 - rx_used)}")
+        if options & 4 and self.motion and self.motion.line_number:
+            fields.append(f"Ln:{self.motion.line_number}")
         if options & 8:
             fields.append(f"FS:{feed:.0f},{speed:.0f}")
         if pins and options & 16:
@@ -812,7 +841,7 @@ class VirtualController:
                 if command is None:
                     raise CommandError(11)
                 line = strip_comments(command)
-                if active and (line.startswith(("$", "#")) or not line):
+                if active and (line.startswith(("$", "#")) or line == "%"):
                     raise PlannerBarrier
                 if startup:
                     self.startup_block = line
@@ -1022,6 +1051,7 @@ class VirtualController:
         self.modal = replace(self.modal, motion=1, plane=17, absolute=True, feed_mode=94,
                              workspace=0, spindle=5, coolant=0, feed_override=True, spindle_override=True, feed_hold=True)
         self.modal_macro = None
+        self.stream_program = False
         if self.check_position is None:
             self.emit("[MSG:Pgm End]")
 
@@ -1114,6 +1144,9 @@ class VirtualController:
 
     def execute(self, command, now):
         if not command:
+            self.respond()
+        elif command == "%":
+            self.stream_program = not self.stream_program
             self.respond()
         elif command.startswith("$J="):
             if self.check_position is not None:
@@ -1323,6 +1356,9 @@ class VirtualController:
             return
         if any(letter not in "XYZFSTNLPIJKRQHED" for letter in values):
             raise CommandError(36)
+        line_number = values.get("N", 0)
+        if line_number != int(line_number) or not 0 <= line_number <= 10_000_000:
+            raise CommandError(27)
         if (any(not any(code in group for group in MODAL_GROUPS) for code in g_codes)
                 or any(code not in ({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 60, 61}
                                     | OVERRIDE_CODES | AUXILIARY_CODES | MODAL_STATE_CODES)
@@ -1519,6 +1555,8 @@ class VirtualController:
                 self.start_tool_change(now, work_z)
                 return
         moved = False
+        previous_motion = self.motion
+        queued_before = len(self.planner)
         if 10 in g_codes:
             if tool_table_write:
                 self.set_tool(modal, axes, values)
@@ -1578,6 +1616,12 @@ class VirtualController:
                 deferred_outputs = ()
             if self.alarm:
                 return
+        if len(self.planner) > queued_before:
+            self.planner[-1].line_number = int(line_number)
+        elif self.motion is not None and self.motion is not previous_motion:
+            self.motion.line_number = int(line_number)
+            if self.motion.kind == "Sequence":
+                self.sequence_line_number = int(line_number)
         if not jog:
             self.modal = modal
             if override and self.check_position is None:
@@ -2026,6 +2070,7 @@ class VirtualController:
             self.position = phases[-1].target
             return
         self.motion_phases.extend(phases)
+        self.sequence_line_number = 0
         self.next_motion_phase(now, starting=True)
 
     def next_motion_phase(self, now, starting=False):
@@ -2034,6 +2079,7 @@ class VirtualController:
             distance = math.dist(self.position, phase.target)
             if phase.dwell:
                 self.start_motion(self.position, 0, "Sequence", now, duration=phase.dwell)
+                self.motion.line_number = self.sequence_line_number
                 return
             if not distance:
                 continue
@@ -2057,6 +2103,7 @@ class VirtualController:
                               rate_limit=rate)
             self.motion.spindle_off = phase.spindle_off
             self.motion.spindle_multiplier = phase.spindle_multiplier
+            self.motion.line_number = self.sequence_line_number
             return
         if self.phase_program_flow is not None:
             self.finish_program_block(self.phase_program_flow, now)

@@ -61,6 +61,41 @@ class SenderWorkflow(unittest.TestCase):
         self.socket.sendall(byte)
         return self.read_until(lambda line: line.startswith("<"))[-1]
 
+    def test_line_terminators_blank_lines_and_program_markers(self):
+        self.socket.sendall(b"\r\n\n\r   \r\n%\r\nG21\r\n%\r\n?")
+        replies = self.read_until(lambda line: line.startswith("<"))
+        self.assertEqual(replies[:-1], ["ok"] * 6)
+        self.assertFalse(self.session.engine.stream_program)
+        self.socket.sendall(b"%\n?")
+        self.assertEqual(self.read_until(lambda line: line.startswith("<"))[:-1], ["ok"])
+        self.assertTrue(self.session.engine.stream_program)
+        self.socket.sendall(b"G2X\x081\n?")
+        self.assertEqual(self.read_until(lambda line: line.startswith("<"))[:-1], ["ok"])
+        self.assertIn(" G21 ", self.command("$G")[0])
+
+    def test_legacy_realtime_bytes_can_be_kept_in_comments(self):
+        self.command("$39=0")
+        self.socket.sendall(b"(LITERAL ?!~)\n\x80")
+        replies = self.read_until(lambda line: line.startswith("<"))
+        self.assertEqual(replies[:-1], ["ok"])
+        self.command("$39=1")
+        self.socket.sendall(b"(LEGACY ?)\n\x80")
+        replies = self.read_until(lambda line: line.startswith("<"))
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(self.read_until(lambda line: line.startswith("<"))[:-1], ["ok"])
+
+    def test_status_reports_the_executing_line_not_the_queued_line(self):
+        self.command("G53 G0 X60 Y60 Z-30")
+        self.session.engine.set_playback_rate(1)
+        with patch("simulator_session.monotonic", return_value=100) as clock:
+            self.socket.sendall(b"N100 G91 G1 X10 F600\nN110 X10\n?")
+            response = self.read_until(lambda line: line.startswith("<"))[-1]
+            self.assertIn("|Ln:100|", response)
+            clock.return_value += self.session.engine.motion.duration + 0.01
+            self.assertIn("|Ln:110|", self.status())
+            clock.return_value += 2
+            self.assertNotIn("|Ln:", self.status())
+
     def test_firmware_changes_and_limits_survive_restart(self):
         self.assertIn("[AXS:3:XYZ]", self.command("$I"))
         self.assertTrue(any(line.startswith("[SETTINGGROUP:44|43|") for line in self.command("$EG")))
