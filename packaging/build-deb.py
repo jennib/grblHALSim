@@ -57,7 +57,7 @@ def main():
         "[Desktop Entry]\nType=Application\nName=grblHAL Simulator\n"
         f"Exec={PACKAGE}\nTerminal=false\nCategories=Utility;\n"
     )
-    sources = ("app.py", "simulator_session.py", "virtual_controller.py", "firmware_settings.py", "gcode.py", "LICENSE")
+    sources = ("app.py", "machine_view.py", "simulator_session.py", "virtual_controller.py", "firmware_settings.py", "gcode.py", "LICENSE")
     files = [(f"{INSTALL_DIR}/{name}", (ROOT / name).read_bytes(), 0o644) for name in sources]
     files.extend([
         (f"usr/bin/{PACKAGE}", launcher.encode(), 0o755),

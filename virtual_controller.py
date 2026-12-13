@@ -366,6 +366,7 @@ class VirtualController:
         self.phase_program_flow = None
         self.sequence_line_number = 0
         self.temporary_offset = ZERO if self.settings[384] else self.references[92]
+        self.probe_contacts = deque(maxlen=32)
         self.probe_position = ZERO
         self.probe_workspace = 0
         self.probe_success = False
@@ -551,6 +552,7 @@ class VirtualController:
             if not low < base_z + z_thickness < high:
                 raise ValueError(f"The plate top must be within Z travel ({low:g} to {high:g} mm machine Z).")
         self.plate = TouchPlate.at_corner(self.position[:2], base_z, corner, xy_thickness, z_thickness, tool_diameter)
+        self.probe_contacts.clear()
 
     def is_homing(self):
         return self.motion is not None and self.motion.kind == "Home"
@@ -1312,6 +1314,8 @@ class VirtualController:
         self.held_at = None
         self.probe_success = success
         self.probe_position = self.position
+        if success:
+            self.probe_contacts.append(self.position)
         self.probe_workspace = self.modal.workspace
         if int(self.settings[10]) & 128:
             self.emit(self.probe_report())

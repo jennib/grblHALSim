@@ -7,6 +7,7 @@ from time import monotonic
 import tkinter as tk
 from tkinter import ttk
 
+from machine_view import MachineView
 from simulator_session import DATA_DIR, DEFAULT_PORT, ROOT, SimulatorInput, SimulatorSession
 from virtual_controller import WORKSPACES
 
@@ -23,7 +24,7 @@ WARN = "#ffb68e"
 FONT = "Segoe UI"
 MONO = "Consolas"
 SETTINGS = DATA_DIR / "desktop.json"
-APP_VERSION = "2026.12.12.9"
+APP_VERSION = "2026.12.13.1"
 INPUT_LABELS = {
     SimulatorInput.PROBE: "Probe",
     SimulatorInput.X_LIMIT: "X limit",
@@ -54,6 +55,8 @@ class SimulatorApp:
     def __init__(self, root):
         self.root = root
         self.session = None
+        self.machine_view = None
+        self.always_on_top = tk.BooleanVar(master=root, value=False)
         self.peer = None
         self.active_inputs = set()
         self.settings = load_settings()
@@ -141,13 +144,18 @@ class SimulatorApp:
         self.action = self.button(toolbar, "Start", self.toggle, primary=True)
         self.action.configure(width=5)
         self.action.grid(row=0, column=6, padx=(7, 6))
-        self.button(toolbar, "Licenses", self.show_licenses).grid(row=0, column=7)
+        self.button(toolbar, "3D View", self.show_machine_view).grid(row=0, column=7, padx=(0, 6))
+        self.button(toolbar, "Licenses", self.show_licenses).grid(row=0, column=8)
 
         playback_row = tk.Frame(toolbar, bg=PANEL)
-        playback_row.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(8, 0))
+        playback_row.grid(row=1, column=0, columnspan=9, sticky="ew", pady=(8, 0))
         self.label(playback_row, "Playback speed", bold=True).pack(side="left")
         self.label(playback_row, textvariable=self.playback_label, color=ACCENT,
                    size=14, bold=True, width=4).pack(side="right")
+        tk.Checkbutton(playback_row, text="Always on top", variable=self.always_on_top,
+                       command=self.update_topmost, bg=PANEL, fg=TEXT,
+                       activebackground=PANEL, activeforeground=TEXT,
+                       selectcolor=FIELD).pack(side="right", padx=(4, 0))
         tk.Scale(
             playback_row, from_=PLAYBACK_MIN, to=PLAYBACK_MAX, orient="horizontal",
             resolution=1, showvalue=False, variable=self.playback, command=self.update_playback,
@@ -331,6 +339,8 @@ class SimulatorApp:
 
     def render_machine(self):
         engine = self.session.engine if self.session else None
+        if self.machine_view is not None and self.machine_view.winfo_exists():
+            self.machine_view.update_scene(engine, self.spoilboard_z.get())
         stopped = engine is not None and engine.motion is None
         placed = engine is not None and engine.plate is not None
         self.place_plate_button.configure(state="normal" if stopped else "disabled")
@@ -421,6 +431,17 @@ class SimulatorApp:
         self.console.configure(state="normal")
         self.console.delete("1.0", "end")
         self.console.configure(state="disabled")
+
+    def update_topmost(self):
+        self.root.attributes("-topmost", self.always_on_top.get())
+
+    def show_machine_view(self):
+        if self.machine_view is None or not self.machine_view.winfo_exists():
+            self.machine_view = MachineView(self.root)
+            self.render_machine()
+        else:
+            self.machine_view.deiconify()
+        self.machine_view.lift()
 
     def show_licenses(self):
         dialog = tk.Toplevel(self.root, bg=PANEL)
