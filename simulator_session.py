@@ -28,7 +28,8 @@ OUTPUT_HIGH_WATER = 65536
 
 
 class SimulatorSession:
-    def __init__(self, port, data_dir=DATA_DIR, host="0.0.0.0", on_activity=None, *, playback_rate=1):
+    def __init__(self, port, data_dir=DATA_DIR, host="0.0.0.0", on_activity=None, *,
+                 playback_rate=1, alarm_on_overtravel=False):
         self.client = None
         self.peer = None
         self.pending_output = bytearray()
@@ -44,7 +45,8 @@ class SimulatorSession:
             self.listener.setblocking(False)
             self.port = self.listener.getsockname()[1]
             self.engine = VirtualController(data_dir / str(self.port) / "controller.json", self.send,
-                                            self.trace_command if on_activity else None, playback_rate=playback_rate)
+                                            self.trace_command if on_activity else None, playback_rate=playback_rate,
+                                            alarm_on_overtravel=alarm_on_overtravel)
         except OSError:
             self.listener.close()
             raise

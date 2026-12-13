@@ -3,6 +3,7 @@
 from datetime import datetime
 import json
 import math
+import re
 from time import monotonic
 import tkinter as tk
 from tkinter import ttk
@@ -24,7 +25,8 @@ WARN = "#ffb68e"
 FONT = "Segoe UI"
 MONO = "Consolas"
 SETTINGS = DATA_DIR / "desktop.json"
-APP_VERSION = "2026.12.13.1"
+WINDOW_POSITION = re.compile(r"(?:[+-]-?\d{1,6}){2}")
+APP_VERSION = "2026.12.13.2"
 INPUT_LABELS = {
     SimulatorInput.PROBE: "Probe",
     SimulatorInput.X_LIMIT: "X limit",
@@ -90,6 +92,7 @@ class SimulatorApp:
         minimum_height = max(430, layout.winfo_reqheight())
         root.minsize(minimum_width, minimum_height)
         root.geometry(f"{max(900, minimum_width)}x{max(490, minimum_height)}")
+        self.restore_window_position(root, "main_window_position")
         self.poll_timer = root.after(10 if self.session else 100, self.poll)
 
     @staticmethod
@@ -437,11 +440,27 @@ class SimulatorApp:
 
     def show_machine_view(self):
         if self.machine_view is None or not self.machine_view.winfo_exists():
-            self.machine_view = MachineView(self.root)
+            self.machine_view = MachineView(self.root, on_close=self.save_preview_position)
+            self.restore_window_position(self.machine_view, "preview_window_position")
             self.render_machine()
         else:
             self.machine_view.deiconify()
         self.machine_view.lift()
+
+    def restore_window_position(self, window, setting):
+        position = self.settings.get(setting)
+        if isinstance(position, str) and WINDOW_POSITION.fullmatch(position):
+            window.geometry(position)
+
+    def save_window_position(self, window, setting):
+        if window.state() != "normal":
+            return
+        position = WINDOW_POSITION.search(window.geometry())
+        if position and position.group() != self.settings.get(setting):
+            self.save_settings(**{setting: position.group()})
+
+    def save_preview_position(self, window):
+        self.save_window_position(window, "preview_window_position")
 
     def show_licenses(self):
         dialog = tk.Toplevel(self.root, bg=PANEL)
@@ -483,7 +502,7 @@ class SimulatorApp:
 
         try:
             self.session = SimulatorSession(port, on_activity=self.log,
-                                            playback_rate=self.playback.get())
+                                            playback_rate=self.playback.get(), alarm_on_overtravel=True)
         except OSError as error:
             self.show_error(f"Could not start the simulator. {error}")
             return
@@ -513,6 +532,9 @@ class SimulatorApp:
 
     def close(self):
         self.root.after_cancel(self.poll_timer)
+        self.save_window_position(self.root, "main_window_position")
+        if self.machine_view is not None and self.machine_view.winfo_exists():
+            self.machine_view.destroy()
         if self.session is not None:
             self.session.close()
         self.root.destroy()

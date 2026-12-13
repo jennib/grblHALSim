@@ -314,11 +314,12 @@ class Motion:
 
 
 class VirtualController:
-    def __init__(self, state_path, emit, on_command=None, *, playback_rate=1):
+    def __init__(self, state_path, emit, on_command=None, *, playback_rate=1, alarm_on_overtravel=False):
         self.state_path = state_path
         self.emit = emit
         self.on_command = on_command
         self.playback_rate = playback_rate
+        self.alarm_on_overtravel = alarm_on_overtravel
         try:
             self.settings, self.offsets, self.references, self.startup, self.tools = read_state(state_path)
         except (ValueError, KeyError, TypeError) as error:
@@ -472,6 +473,14 @@ class VirtualController:
         force_origin = bool(int(self.settings[22]) & 8)
         return tuple((0.0, self.settings[130 + axis]) if force_origin and direction & (1 << axis)
                      else (-self.settings[130 + axis], 0.0) for axis in range(3))
+
+    def motion_limit_bounds(self):
+        if self.hard_limits_enabled:
+            return self.bounds()
+        if self.alarm_on_overtravel:
+            # With simulated crash protection alone, an exact endpoint on the limit is valid.
+            return tuple((low - 1e-8, high + 1e-8) for low, high in self.bounds())
+        return ()
 
     def limit_mask(self):
         # Buttons and geometry model contact on correctly wired switches, so
@@ -2437,14 +2446,14 @@ class VirtualController:
             acceleration = min(self.settings[120 + i] * ratio for i, ratio in ratios)
             fraction = 1.0
             event = ""
-            if self.hard_limits_enabled:
-                if self.limit_mask():
-                    self.raise_alarm(1)
-                    return
-                for start, end, (low, high) in zip(self.position, phase.target, self.bounds()):
-                    if end != start and not low < end < high:
-                        fraction = min(fraction, (min(high, max(low, end)) - start) / (end - start))
-                        event = "hard limit"
+            if self.hard_limits_enabled and self.limit_mask():
+                self.raise_alarm(1)
+                return
+            for start, end, (low, high) in zip(self.position, phase.target, self.motion_limit_bounds()):
+                if end != start and not low < end < high:
+                    hit = (min(high, max(low, end)) - start) / (end - start)
+                    if 0 <= hit <= fraction:
+                        fraction, event = hit, "hard limit"
             override = "" if phase.spindle_multiplier is not None else "rapid" if math.isinf(phase.feed) else "feed"
             self.start_motion(offset_point(self.position, phase.target, fraction), min(phase.feed, rate), "Sequence", now,
                               event, acceleration=acceleration, override_kind=override,
@@ -2561,21 +2570,23 @@ class VirtualController:
                 if probe_away:
                     contact = min(1.0, contact + 1e-8 / distance)
                 fraction, event = contact, "contact"
-        if self.check_position is None and self.hard_limits_enabled and path:
+        motion_bounds = self.motion_limit_bounds() if self.check_position is None else ()
+        if motion_bounds and path:
             for index, end in enumerate(path_points[1:]):
-                if all(low < value < high for value, (low, high) in zip(end, self.bounds())):
+                if all(low < value < high for value, (low, high) in zip(end, motion_bounds)):
                     continue
                 left, right = checkpoints[index:index + 2]
                 for _ in range(45):
                     middle = (left + right) / 2
-                    if all(low < value < high for value, (low, high) in zip(path.point(middle), self.bounds())):
+                    if all(low < value < high for value, (low, high) in zip(path.point(middle), motion_bounds)):
                         left = middle
                     else:
                         right = middle
-                fraction, event = right, "hard limit"
+                if right <= fraction:
+                    fraction, event = right, "hard limit"
                 break
-        elif self.check_position is None and self.hard_limits_enabled:
-            for i, (low, high) in enumerate(self.bounds()):
+        elif motion_bounds:
+            for i, (low, high) in enumerate(motion_bounds):
                 end, start = target[i], origin[i]
                 if end == start or low < end < high:
                     continue

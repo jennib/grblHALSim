@@ -94,6 +94,32 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("G53 G0 X0", activity)
         self.assertIn("ALARM:1", activity)
 
+    def test_overtravel_sends_collision_alarm_and_locks_sender(self):
+        self.app.playback.set(12)
+        self.app.update_playback("12")
+        engine = self.app.session.engine
+        engine.settings[20] = engine.settings[21] = 0
+        high_y = engine.bounds()[1][1]
+        client = self.enterContext(socket.create_connection(("127.0.0.1", self.port), timeout=1))
+        client.setblocking(False)
+        received = bytearray()
+
+        def received_line(fragment):
+            try:
+                received.extend(client.recv(4096))
+            except BlockingIOError:
+                pass
+            return fragment in received
+
+        client.sendall(f"G53 G0 Y{high_y + 50:g}\n".encode("ascii"))
+        self.wait_for(lambda: received_line(b"ALARM:1\r\n"))
+        self.assertIsNone(engine.motion)
+        self.assertAlmostEqual(engine.position[1], high_y)
+
+        client.sendall(b"?G53 G0 Y0\n")
+        self.wait_for(lambda: received_line(b"error:9\r\n"))
+        self.assertIn(b"<Alarm", received)
+
     def test_spoilboard_placement_uses_machine_z_and_saves_the_offset(self):
         engine = self.app.session.engine
         self.app.plate_reference.set("Spoilboard")
